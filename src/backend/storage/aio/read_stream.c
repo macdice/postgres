@@ -86,8 +86,20 @@
 typedef struct InProgressIO
 {
 	int16		buffer_index;
+	uint64		source_id;
 	ReadBuffersOperation op;
 } InProgressIO;
+
+typedef struct ReadStreamSource
+{
+	uint64		id;
+
+	Relation	rel;
+	SMgrRelation smgr;
+	char		persistence;
+	ForkNumber	forknum;
+	BufferAccessStrategy strategy;
+} ReadStreamSource;
 
 /*
  * State for managing a stream of reads.
@@ -127,6 +139,9 @@ struct ReadStream
 	/* scan stats counters */
 	IOStats    *stats;
 
+	/* Source of blocks (relation, fork number etc). */
+	ReadStreamSource source;
+
 	/*
 	 * One-block buffer to support 'ungetting' a block number, to resolve flow
 	 * control problems when I/Os are split.
@@ -145,6 +160,7 @@ struct ReadStream
 	BlockNumber seq_until_processed;
 
 	/* The read operation we are currently preparing. */
+	ReadStreamSource pending_read_source;
 	BlockNumber pending_read_blocknum;
 	int16		pending_read_nblocks;
 
@@ -306,6 +322,19 @@ read_stream_unget_block(ReadStream *stream, BlockNumber blocknum)
 	stream->buffered_blocknum = blocknum;
 }
 
+static void
+read_stream_initialize_io(ReadStream *stream,
+						  int io_index,
+						  const ReadStreamSource *source)
+{
+	stream->ios[io_index].op.rel = source->rel;
+	stream->ios[io_index].op.smgr = source->smgr;
+	stream->ios[io_index].op.persistence = source->persistence;
+	stream->ios[io_index].op.forknum = source->forknum;
+	stream->ios[io_index].op.strategy = source->strategy;
+	stream->ios[io_index].source_id = source->id;
+}
+
 /*
  * Start as much of the current pending read as we can.  If we have to split it
  * because of the per-backend buffer limit, or the buffer manager decides to
@@ -443,6 +472,17 @@ read_stream_start_pending_read(ReadStream *stream)
 	while (stream->initialized_buffers < buffer_index + nblocks)
 		stream->buffers[stream->initialized_buffers++] = InvalidBuffer;
 	requested_nblocks = nblocks;
+
+	/*
+	 * Relation switches are expected to be rare, so try to avoid having to
+	 * store all the details every time.
+	 */
+	if (unlikely(stream->ios[io_index].source_id !=
+				 stream->pending_read_source.id))
+		read_stream_initialize_io(stream,
+								  io_index,
+								  &stream->pending_read_source);
+
 	need_wait = StartReadBuffers(&stream->ios[io_index].op,
 								 &stream->buffers[buffer_index],
 								 stream->pending_read_blocknum,
@@ -701,7 +741,8 @@ read_stream_look_ahead(ReadStream *stream)
 
 		/* Can we merge it with the pending read? */
 		if (stream->pending_read_nblocks > 0 &&
-			stream->pending_read_blocknum + stream->pending_read_nblocks == blocknum)
+			stream->pending_read_blocknum + stream->pending_read_nblocks == blocknum &&
+			stream->pending_read_source.id == stream->source.id)
 		{
 			stream->pending_read_nblocks++;
 			continue;
@@ -724,6 +765,8 @@ read_stream_look_ahead(ReadStream *stream)
 		/* This is the start of a new pending read. */
 		stream->pending_read_blocknum = blocknum;
 		stream->pending_read_nblocks = 1;
+		if (stream->pending_read_source.id != stream->source.id)
+			stream->pending_read_source = stream->source;
 	}
 
 	/*
@@ -953,21 +996,49 @@ read_stream_begin_impl(int flags,
 	stream->resume_readahead_distance = stream->readahead_distance;
 	stream->resume_combine_distance = stream->combine_distance;
 
+	/* Initial source of blocks that callback refers to, and strategy. */
+	stream->source.id = 1;
+	stream->source.rel = rel;
+	stream->source.smgr = smgr;
+	stream->source.persistence = persistence;
+	stream->source.forknum = forknum;
+	stream->source.strategy = strategy;
+
 	/*
-	 * Since we always access the same relation, we can initialize parts of
-	 * the ReadBuffersOperation objects and leave them that way, to avoid
-	 * wasting CPU cycles writing to them for each read.
+	 * Pending read starts off with a lower id, so the source will be
+	 * initialized from the above on first use.
+	 */
+	stream->pending_read_source.id = 0;
+
+	/*
+	 * InProgressIO objects are initialized from pending_read_source when IOs
+	 * are started, but only if id doesn't match already to avoid repeated
+	 * stores.
 	 */
 	for (int i = 0; i < max_ios; ++i)
-	{
-		stream->ios[i].op.rel = rel;
-		stream->ios[i].op.smgr = smgr;
-		stream->ios[i].op.persistence = persistence;
-		stream->ios[i].op.forknum = forknum;
-		stream->ios[i].op.strategy = strategy;
-	}
+		stream->ios[i].source_id = 0;
 
 	return stream;
+}
+
+/*
+ * One or more of the members of stream->source has changed.
+ */
+static void
+read_stream_source_changed(ReadStream *stream)
+{
+	/*
+	 * Prevent I/O combination across relation switches by bumping id.  This
+	 * also causes members of InProgressIO to be filled in when reusing them
+	 * to start an IO.
+	 */
+	stream->source.id++;
+
+	/*
+	 * Disable the fast path for a cycle if it was enabled, since it doesn't
+	 * check the id when starting an IO.
+	 */
+	stream->fast_path = false;
 }
 
 /*
@@ -1020,6 +1091,22 @@ read_stream_begin_smgr_relation(int flags,
 }
 
 /*
+ * Switch to reading blocks from another SMgr relation/fork.
+ */
+void
+read_stream_switch_smgr_relation(ReadStream *stream,
+								 SMgrRelation smgr,
+								 char smgr_persistence,
+								 ForkNumber forknum)
+{
+	stream->source.rel = NULL;
+	stream->source.smgr = smgr;
+	stream->source.persistence = smgr_persistence;
+	stream->source.forknum = forknum;
+	read_stream_source_changed(stream);
+}
+
+/*
  * Pull one pinned buffer out of a stream.  Each call returns successive
  * blocks in the order specified by the callback.  If per_buffer_data_size was
  * set to a non-zero size, *per_buffer_data receives a pointer to the extra
@@ -1055,6 +1142,7 @@ read_stream_next_buffer(ReadStream *stream, void **per_buffer_data)
 		Assert(stream->pending_read_nblocks == 0);
 		Assert(stream->per_buffer_data_size == 0);
 		Assert(stream->initialized_buffers > stream->oldest_buffer_index);
+		Assert(stream->ios[0].source_id == stream->source.id);
 
 		/* We're going to return the buffer we pinned last time. */
 		oldest_buffer_index = stream->oldest_buffer_index;
@@ -1349,6 +1437,14 @@ read_stream_next_buffer(ReadStream *stream, void **per_buffer_data)
 		stream->per_buffer_data_size == 0)
 	{
 		/*
+		 * The fast path spins on one InProgressIO (index 0), but it doesn't
+		 * spend cycles storing the relation/fork information that rarely
+		 * changes.  Do that here.
+		 */
+		if (unlikely(stream->ios[0].source_id != stream->source.id))
+			read_stream_initialize_io(stream, 0, &stream->source);
+
+		/*
 		 * The fast path spins on one buffer entry repeatedly instead of
 		 * rotating through the whole queue and clearing the entries behind
 		 * it.  If the buffer it starts with happened to be forwarded between
@@ -1378,7 +1474,7 @@ read_stream_next_buffer(ReadStream *stream, void **per_buffer_data)
 BlockNumber
 read_stream_next_block(ReadStream *stream, BufferAccessStrategy *strategy)
 {
-	*strategy = stream->ios[0].op.strategy;
+	*strategy = stream->source.strategy;
 	return read_stream_get_block(stream, NULL);
 }
 
@@ -1412,22 +1508,13 @@ read_stream_resume(ReadStream *stream)
 /*
  * Stop using a buffer access strategy for reads from this stream.
  *
- * This clears the strategy for all of the stream's ReadBuffersOperations,
- * including those with in-progress IOs. The completion of an IO whose
- * strategy was cleared while it was in flight may have a small amount of its
- * read time attributed to IOCONTEXT_NORMAL instead of the strategy's
- * IOContext, because WaitReadBuffers() derives the IOContext from the (now
- * cleared) strategy. This is bounded by the stream's look-ahead window and
- * happens at most once, when the strategy is first cleared, so it is not worth
- * the complexity of preserving the original IOContext for those IOs.
- *
  * Note that the caller is responsible for freeing the strategy's memory.
  */
 void
 read_stream_clear_strategy(ReadStream *stream)
 {
-	for (int i = 0; i < stream->max_ios; ++i)
-		stream->ios[i].op.strategy = NULL;
+	stream->source.strategy = NULL;
+	read_stream_source_changed(stream);
 }
 
 /*
