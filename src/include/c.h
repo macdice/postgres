@@ -1365,6 +1365,22 @@ typedef struct PGAlignedXLogBlock PGAlignedXLogBlock;
 
 #endif							/* !(g++ < 9) */
 
+/*
+ * To encourage auto-vectorization, it can be useful to tell the compiler
+ * about the alignment of a pointer.  The array pointed to must actually have
+ * that alignment.
+ */
+#if defined(__cplusplus) && __cplusplus >= 202002L
+#define pg_assume_aligned(p, align) std::assume_aligned<align>(p)
+#elif defined(__has_builtin) && __has_builtin(__builtin_assume_aligned)
+#define pg_assume_aligned(p, align) __builtin_assume_aligned((p), (align))
+#elif defined(_MSC_VER)
+#define pg_assume_aligned(p, align) \
+	(__assume(((uintptr_t) (p) & ((size_t) (align) - 1)) == 0), (p))
+#else
+#define pg_assume_aligned(p, align) (p)
+#endif
+
 /* msb for char */
 #define HIGHBIT					(0x80)
 #define IS_HIGHBIT_SET(ch)		((unsigned char)(ch) & HIGHBIT)
