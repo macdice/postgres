@@ -975,6 +975,13 @@ read_stream_begin_impl(int flags,
 	}
 
 	/*
+	 * Activate recovery logic in bufmgr.c that avoids reading blocks between
+	 * StartLockBufferForRedo() and CompleteLockBufferForRedo().
+	 */
+	if (flags & READ_STREAM_IN_RECOVERY)
+		stream->read_buffers_flags |= READ_BUFFERS_IN_RECOVERY;
+
+	/*
 	 * Capture stable values for these two GUC-derived numbers for the
 	 * lifetime of this stream, so we don't have to worry about the GUCs
 	 * changing underneath us beyond this point.
