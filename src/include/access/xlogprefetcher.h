@@ -17,15 +17,19 @@
 #include "access/xlogreader.h"
 #include "access/xlogrecord.h"
 
+#define XLOGPREFETCHER_MAX_STREAMS 1024
+
 /* GUCs */
 extern PGDLLIMPORT int recovery_prefetch;
+extern PGDLLIMPORT int recovery_prefetch_streams;
+extern PGDLLIMPORT int recovery_prefetch_buffers;
+extern PGDLLIMPORT bool recovery_prefetch_statistics;
 
 /* Possible values for recovery_prefetch */
 typedef enum
 {
 	RECOVERY_PREFETCH_OFF,
 	RECOVERY_PREFETCH_ON,
-	RECOVERY_PREFETCH_TRY,
 }			RecoveryPrefetchValue;
 
 struct XLogPrefetcher;

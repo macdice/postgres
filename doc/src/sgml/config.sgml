@@ -4217,18 +4217,14 @@ include_dir 'conf.d'
        <para>
         Whether to try to prefetch blocks that are referenced in the WAL that
         are not yet in the buffer pool, during recovery.  Valid values are
-        <literal>off</literal>, <literal>on</literal> and
-        <literal>try</literal> (the default).  The setting
-        <literal>try</literal> enables
-        prefetching only if the operating system provides support for issuing
-        read-ahead advice.
+        <literal>off</literal> and <literal>on</literal> (the default).
        </para>
        <para>
         Prefetching blocks that will soon be needed can reduce I/O wait times
         during recovery with some workloads.
         See also the <xref linkend="guc-wal-decode-buffer-size"/> and
         <xref linkend="guc-maintenance-io-concurrency"/> settings, which limit
-        prefetching activity.
+        prefetching activity. XXX and recovery_prefetch_streams
        </para>
       </listitem>
      </varlistentry>

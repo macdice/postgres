@@ -402,7 +402,7 @@ static const struct config_enum_entry huge_pages_status_options[] = {
 static const struct config_enum_entry recovery_prefetch_options[] = {
 	{"off", RECOVERY_PREFETCH_OFF, false},
 	{"on", RECOVERY_PREFETCH_ON, false},
-	{"try", RECOVERY_PREFETCH_TRY, false},
+	{"try", RECOVERY_PREFETCH_ON, false},
 	{"true", RECOVERY_PREFETCH_ON, true},
 	{"false", RECOVERY_PREFETCH_OFF, true},
 	{"yes", RECOVERY_PREFETCH_ON, true},
