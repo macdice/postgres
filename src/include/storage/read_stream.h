@@ -64,6 +64,13 @@
  */
 #define READ_STREAM_USE_BATCHING 0x08
 
+/*
+ * Use READ_BUFFERS_IN_RECOVERY flag for StartReadBuffers(), and
+ * maintenance_io_concurrency rather than effective_io_concurrency as the
+ * concurrency limit.
+ */
+#define READ_STREAM_IN_RECOVERY 0x10
+
 struct ReadStream;
 typedef struct ReadStream ReadStream;
 struct IOStats;
