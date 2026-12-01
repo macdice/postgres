@@ -860,7 +860,10 @@ read_stream_begin_impl(int flags,
 		 * Avoid circularity while trying to look up tablespace settings or
 		 * before spccache.c is ready.
 		 */
-		max_ios = effective_io_concurrency;
+		if (flags & READ_STREAM_MAINTENANCE)
+			max_ios = maintenance_io_concurrency;
+		else
+			max_ios = effective_io_concurrency;
 	}
 	else if (flags & READ_STREAM_MAINTENANCE)
 		max_ios = get_tablespace_maintenance_io_concurrency(tablespace_id);
