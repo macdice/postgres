@@ -1272,6 +1272,102 @@ PinBufferForBlock(Relation rel,
 }
 
 /*
+ * Set or clear a marker between StartLockBufferForRedo() and
+ * CompleteLockBufferForRedo().  This flag only affects recovery's
+ * interactions with the buffer pool: see StartReadBuffersImpl().
+ */
+static inline void
+BufferSetRecoveryWillInit(Buffer buffer, bool value)
+{
+	BufferDesc *bufHdr = GetBufferDescriptor(buffer - 1);
+
+	Assert(AmStartupProcess());
+
+	if (value)
+		pg_atomic_fetch_or_u64(&bufHdr->state, BM_RECOVERY_WILL_INIT);
+	else
+		pg_atomic_fetch_and_u64(&bufHdr->state, ~BM_RECOVERY_WILL_INIT);
+}
+
+static inline bool
+BufferGetRecoveryWillInit(Buffer buffer)
+{
+	BufferDesc *bufHdr = GetBufferDescriptor(buffer - 1);
+
+	Assert(AmStartupProcess());
+
+	return pg_atomic_read_u64(&bufHdr->state) & BM_RECOVERY_WILL_INIT;
+}
+
+/*
+ * First step in a two-step variant of RBM_ZERO_AND_LOCK or
+ * RBM_ZERO_AND_CLEANUP_LOCK, used only in recovery.  This step pins the
+ * buffer during WAL prefetching.
+ */
+Buffer
+StartLockBufferForRedo(SMgrRelation smgr,
+					   ForkNumber forkNum,
+					   BlockNumber blockNum,
+					   BufferAccessStrategy strategy)
+{
+	BufferDesc *bufHdr;
+	Buffer		buffer;
+	bool		found;
+
+	bufHdr = BufferAlloc(smgr,
+						 RELPERSISTENCE_PERMANENT,
+						 forkNum,
+						 blockNum,
+						 strategy,
+						 &found,
+						 IOContextForStrategy(strategy));
+
+	/*
+	 * Recovery will not read this buffer until the operation is completed
+	 * (but other backends are free to).
+	 */
+	buffer = BufferDescriptorGetBuffer(bufHdr);
+	BufferSetRecoveryWillInit(buffer, true);
+
+	return BufferDescriptorGetBuffer(bufHdr);
+}
+
+/*
+ * If recovery finishes without replaying the WAL record that was expected to
+ * call CompleteLockBufferForRedo(), XLogPrefetcherFree() is reponsible for
+ * cleaning up the left over pins.  The flags would be harmless on a promoted
+ * primary.
+ */
+void
+CancelLockBufferForRedo(Buffer buffer)
+{
+	Assert(!BufferIsLocal(buffer));
+	Assert(BufferGetRecoveryWillInit(buffer));
+	BufferSetRecoveryWillInit(buffer, false);
+	ReleaseBuffer(buffer);
+}
+
+/*
+ * Second step of StartLockBufferForRedo().  This step acquires the requested
+ * lock for the already pinned buffer, which much be RBM_ZERO_AND_LOCK or
+ * RBM_ZERO_AND_CLEANUP_LOCK.  It zeroes the buffer unless it is already
+ * BM_VALID.
+ */
+void
+CompleteLockBufferForRedo(Buffer buffer, ReadBufferMode mode)
+{
+	BufferDesc *bufHdr;
+	bool		already_valid_hint;
+
+	Assert(!BufferIsLocal(buffer));
+	bufHdr = GetBufferDescriptor(buffer - 1);
+	already_valid_hint = pg_atomic_read_u64(&bufHdr->state) & BM_VALID;
+	ZeroAndLockBuffer(buffer, mode, already_valid_hint);
+
+	BufferSetRecoveryWillInit(buffer, false);
+}
+
+/*
  * ReadBuffer_common -- common logic for all ReadBuffer variants
  *
  * smgr is required, rel is optional unless using P_NEW.
@@ -1495,6 +1591,29 @@ StartReadBuffersImpl(ReadBuffersOperation *operation,
 			 * to the next call, avoiding the need to unpin it here and re-pin
 			 * it in the next call.
 			 */
+			actual_nblocks = i;
+			break;
+		}
+		else if ((flags & READ_BUFFERS_IN_RECOVERY) &&
+				 BufferGetRecoveryWillInit(buffers[i]))
+		{
+			/*
+			 * Recovery is trying to prefetch a block for which it has already
+			 * called StartLockBufferForRedo() but not yet replayed the record
+			 * that will call CompleteLockBufferForRedo().  Reading the buffer
+			 * contents would be wasteful, so we take a shortcut and treat the
+			 * pinned buffer as if it were already valid even though it wasn't
+			 * last time we checked.
+			 *
+			 * This is OK because it *will* be valid by the time the block is
+			 * accessed by the WAL record that started this I/O, because the
+			 * initializing WAL record precedes it.
+			 */
+			if (i == 0)
+			{
+				*nblocks = 1;
+				return false;
+			}
 			actual_nblocks = i;
 			break;
 		}
@@ -6729,13 +6848,20 @@ LockBufferForCleanup(Buffer buffer)
 	Assert(BufferIsPinned(buffer));
 	Assert(PinCountWaitBuf == NULL);
 
-	CheckBufferIsPinnedOnce(buffer);
+	/*
+	 * Recovery might hold additional pins due to prefetched WAL records that
+	 * wanted to read it but encountered BM_RECOVERY_WILL_INIT.  Such records
+	 * won't access the page until they are replayed, at which point the
+	 * cleanup this lock covers will be completed.
+	 */
+	if (!InRecovery)
+		CheckBufferIsPinnedOnce(buffer);
 
 	/*
 	 * We do not yet need to be worried about in-progress AIOs holding a pin,
 	 * as we, so far, only support doing reads via AIO and this function can
-	 * only be called once the buffer is valid (i.e. no read can be in
-	 * flight).
+	 * only be called once the buffer is valid, or ZeroAndLockBuffer() has
+	 * acquired BM_IO_IN_PROGRESS (i.e. no read can be in flight).
 	 */
 
 	/* Nobody else to wait for */
