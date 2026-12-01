@@ -354,6 +354,10 @@ BufFile
 Buffer
 BufferAccessStrategy
 BufferAccessStrategyType
+BufferAssembler
+BufferAssemblerInstruction
+BufferAssemblerOpCode
+BufferAssemblerRegister
 BufferCacheOsPagesContext
 BufferCacheOsPagesRec
 BufferDesc
