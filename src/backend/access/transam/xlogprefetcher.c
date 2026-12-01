@@ -27,98 +27,46 @@
 
 #include "postgres.h"
 
+#include "access/xact.h"
+#include "access/xlog.h"
 #include "access/xlogprefetcher.h"
 #include "access/xlogreader.h"
 #include "catalog/pg_control.h"
 #include "catalog/storage_xlog.h"
 #include "commands/dbcommands_xlog.h"
+#include "executor/instrument_node.h"	/* for type IOStats */
 #include "funcapi.h"
+#include "lib/simplequeue.h"
 #include "miscadmin.h"
 #include "port/atomics.h"
 #include "storage/bufmgr.h"
 #include "storage/fd.h"
+#include "storage/read_stream_pool.h"
 #include "storage/shmem.h"
 #include "storage/smgr.h"
 #include "storage/subsystems.h"
+#include "utils/builtins.h"
 #include "utils/fmgrprotos.h"
 #include "utils/guc_hooks.h"
 #include "utils/hsearch.h"
 #include "utils/timestamp.h"
 #include "utils/tuplestore.h"
 
-/*
- * Every time we process this much WAL, we'll update the values in
- * pg_stat_recovery_prefetch.
- */
-#define XLOGPREFETCHER_STATS_DISTANCE BLCKSZ
-
-/*
- * To detect repeated access to the same block and skip useless extra system
- * calls, we remember a small window of recently prefetched blocks.
- */
-#define XLOGPREFETCHER_SEQ_WINDOW_SIZE 4
-
-/*
- * When maintenance_io_concurrency is not saturated, we're prepared to look
- * ahead up to N times that number of block references.
- */
-#define XLOGPREFETCHER_DISTANCE_MULTIPLIER 4
-
 /* Define to log internal debugging messages. */
 /* #define XLOGPREFETCHER_DEBUG_LEVEL LOG */
 
 /* GUCs */
-int			recovery_prefetch = RECOVERY_PREFETCH_TRY;
+int			recovery_prefetch = RECOVERY_PREFETCH_ON;
+int			recovery_prefetch_streams = 8;
+int			recovery_prefetch_buffers = -1;
+bool		recovery_prefetch_statistics = true;
 
-#ifdef USE_PREFETCH
 #define RecoveryPrefetchEnabled() \
-		(recovery_prefetch != RECOVERY_PREFETCH_OFF && \
-		 maintenance_io_concurrency > 0)
-#else
-#define RecoveryPrefetchEnabled() false
-#endif
+		(recovery_prefetch != RECOVERY_PREFETCH_OFF)
 
 static int	XLogPrefetchReconfigureCount = 0;
 
-/*
- * Enum used to report whether an IO should be started.
- */
-typedef enum
-{
-	LRQ_NEXT_NO_IO,
-	LRQ_NEXT_IO,
-	LRQ_NEXT_AGAIN,
-} LsnReadQueueNextStatus;
-
-/*
- * Type of callback that can decide which block to prefetch next.  For now
- * there is only one.
- */
-typedef LsnReadQueueNextStatus (*LsnReadQueueNextFun) (uintptr_t lrq_private,
-													   XLogRecPtr *lsn);
-
-/*
- * A simple circular queue of LSNs, using to control the number of
- * (potentially) inflight IOs.  This stands in for a later more general IO
- * control mechanism, which is why it has the apparently unnecessary
- * indirection through a function pointer.
- */
-typedef struct LsnReadQueue
-{
-	LsnReadQueueNextFun next;
-	uintptr_t	lrq_private;
-	uint32		max_inflight;
-	uint32		inflight;
-	uint32		completed;
-	uint32		head;
-	uint32		tail;
-	uint32		size;
-	pg_attribute_counted_by(size) struct
-	{
-		bool		io;
-		XLogRecPtr	lsn;
-	}			queue[FLEXIBLE_ARRAY_MEMBER];
-} LsnReadQueue;
+DEFINE_ALLOCATING_SIMPLEQUEUE(buffer_queue, Buffer);
 
 /*
  * A prefetcher.  This is a mechanism that wraps an XLogReader, prefetching
@@ -131,23 +79,16 @@ struct XLogPrefetcher
 	DecodedXLogRecord *record;
 	int			next_block_id;
 
-	/* When to publish stats. */
-	XLogRecPtr	next_stats_shm_lsn;
-
 	/* Book-keeping to avoid accessing blocks that don't exist yet. */
 	HTAB	   *filter_table;
 	dlist_head	filter_queue;
 
-	/* Book-keeping to avoid repeat prefetches. */
-	RelFileLocator recent_rlocator[XLOGPREFETCHER_SEQ_WINDOW_SIZE];
-	BlockNumber recent_block[XLOGPREFETCHER_SEQ_WINDOW_SIZE];
-	int			recent_idx;
-
 	/* Book-keeping to disable prefetching temporarily. */
 	XLogRecPtr	no_readahead_until;
 
-	/* IO depth manager. */
-	LsnReadQueue *streaming_read;
+	ReadStreamPool *stream_pool;
+	IOLimiter  *io_limiter;
+	buffer_queue start_lock_buffers;
 
 	XLogRecPtr	begin_ptr;
 
@@ -169,22 +110,29 @@ typedef struct XLogPrefetcherFilter
 } XLogPrefetcherFilter;
 
 /*
- * Counters exposed in shared memory for pg_stat_recovery_prefetch.
+ * Counters exposed in shared memory for pg_stat_recovery_prefetch and
+ * pg_stat_recovery_prefetch_streams.
  */
 typedef struct XLogPrefetchStats
 {
+	/* Counters */
 	pg_atomic_uint64 reset_time;	/* Time of last reset. */
-	pg_atomic_uint64 prefetch;	/* Prefetches initiated. */
-	pg_atomic_uint64 hit;		/* Blocks already in cache. */
-	pg_atomic_uint64 skip_init; /* Zero-inited blocks skipped. */
 	pg_atomic_uint64 skip_new;	/* New/missing blocks filtered. */
-	pg_atomic_uint64 skip_fpw;	/* FPWs skipped. */
-	pg_atomic_uint64 skip_rep;	/* Repeat accesses skipped. */
+	pg_atomic_uint64 sync_read; /* Fell back to syncronous (if miss). */
+	pg_atomic_uint64 lock_fpi;	/* FPI restored. */
+	pg_atomic_uint64 lock_init; /* Initialized. */
 
 	/* Dynamic values */
 	int			wal_distance;	/* Number of WAL bytes ahead. */
-	int			block_distance; /* Number of block references ahead. */
-	int			io_depth;		/* Number of I/Os in progress. */
+
+	/*
+	 * This is stored in shared memory for cheap observability of pins and IOs
+	 * for ReadStreamPool and the FPI/BKPBLOCK_WILL_INIT logic.
+	 */
+	IOLimiter	io_limiter_storage;
+
+	/* Stream statistics (if recovery_prefetch_statistics=on). */
+	ReadStreamPoolStats stats_storage[XLOGPREFETCHER_MAX_STREAMS + 1];
 } XLogPrefetchStats;
 
 static inline void XLogPrefetcherAddFilter(XLogPrefetcher *prefetcher,
@@ -196,8 +144,8 @@ static inline bool XLogPrefetcherIsFiltered(XLogPrefetcher *prefetcher,
 											BlockNumber blockno);
 static inline void XLogPrefetcherCompleteFilters(XLogPrefetcher *prefetcher,
 												 XLogRecPtr replaying_lsn);
-static LsnReadQueueNextStatus XLogPrefetcherNextBlock(uintptr_t pgsr_private,
-													  XLogRecPtr *lsn);
+static SMgrBlock XLogPrefetcherNextBlock(ReadStreamPool *stream_pool,
+										 void *callback_private_data);
 
 static XLogPrefetchStats *SharedStats;
 
@@ -208,98 +156,6 @@ const ShmemCallbacks XLogPrefetchShmemCallbacks = {
 	.request_fn = XLogPrefetchShmemRequest,
 	.init_fn = XLogPrefetchShmemInit,
 };
-
-static inline LsnReadQueue *
-lrq_alloc(uint32 max_distance,
-		  uint32 max_inflight,
-		  uintptr_t lrq_private,
-		  LsnReadQueueNextFun next)
-{
-	LsnReadQueue *lrq;
-	uint32		size;
-
-	Assert(max_distance >= max_inflight);
-
-	size = max_distance + 1;	/* full ring buffer has a gap */
-	lrq = palloc(offsetof(LsnReadQueue, queue) + sizeof(lrq->queue[0]) * size);
-	lrq->lrq_private = lrq_private;
-	lrq->max_inflight = max_inflight;
-	lrq->size = size;
-	lrq->next = next;
-	lrq->head = 0;
-	lrq->tail = 0;
-	lrq->inflight = 0;
-	lrq->completed = 0;
-
-	return lrq;
-}
-
-static inline void
-lrq_free(LsnReadQueue *lrq)
-{
-	pfree(lrq);
-}
-
-static inline uint32
-lrq_inflight(LsnReadQueue *lrq)
-{
-	return lrq->inflight;
-}
-
-static inline uint32
-lrq_completed(LsnReadQueue *lrq)
-{
-	return lrq->completed;
-}
-
-static inline void
-lrq_prefetch(LsnReadQueue *lrq)
-{
-	/* Try to start as many IOs as we can within our limits. */
-	while (lrq->inflight < lrq->max_inflight &&
-		   lrq->inflight + lrq->completed < lrq->size - 1)
-	{
-		Assert(((lrq->head + 1) % lrq->size) != lrq->tail);
-		switch (lrq->next(lrq->lrq_private, &lrq->queue[lrq->head].lsn))
-		{
-			case LRQ_NEXT_AGAIN:
-				return;
-			case LRQ_NEXT_IO:
-				lrq->queue[lrq->head].io = true;
-				lrq->inflight++;
-				break;
-			case LRQ_NEXT_NO_IO:
-				lrq->queue[lrq->head].io = false;
-				lrq->completed++;
-				break;
-		}
-		lrq->head++;
-		if (lrq->head == lrq->size)
-			lrq->head = 0;
-	}
-}
-
-static inline void
-lrq_complete_lsn(LsnReadQueue *lrq, XLogRecPtr lsn)
-{
-	/*
-	 * We know that LSNs before 'lsn' have been replayed, so we can now assume
-	 * that any IOs that were started before then have finished.
-	 */
-	while (lrq->tail != lrq->head &&
-		   lrq->queue[lrq->tail].lsn < lsn)
-	{
-		if (lrq->queue[lrq->tail].io)
-			lrq->inflight--;
-		else
-			lrq->completed--;
-		lrq->tail++;
-		if (lrq->tail == lrq->size)
-			lrq->tail = 0;
-	}
-	if (RecoveryPrefetchEnabled())
-		lrq_prefetch(lrq);
-}
 
 static void
 XLogPrefetchShmemRequest(void *arg)
@@ -314,12 +170,10 @@ static void
 XLogPrefetchShmemInit(void *arg)
 {
 	pg_atomic_init_u64(&SharedStats->reset_time, GetCurrentTimestamp());
-	pg_atomic_init_u64(&SharedStats->prefetch, 0);
-	pg_atomic_init_u64(&SharedStats->hit, 0);
-	pg_atomic_init_u64(&SharedStats->skip_init, 0);
 	pg_atomic_init_u64(&SharedStats->skip_new, 0);
-	pg_atomic_init_u64(&SharedStats->skip_fpw, 0);
-	pg_atomic_init_u64(&SharedStats->skip_rep, 0);
+	pg_atomic_init_u64(&SharedStats->sync_read, 0);
+	pg_atomic_init_u64(&SharedStats->lock_fpi, 0);
+	pg_atomic_init_u64(&SharedStats->lock_init, 0);
 }
 
 /*
@@ -329,14 +183,11 @@ void
 XLogPrefetchResetStats(void)
 {
 	pg_atomic_write_u64(&SharedStats->reset_time, GetCurrentTimestamp());
-	pg_atomic_write_u64(&SharedStats->prefetch, 0);
-	pg_atomic_write_u64(&SharedStats->hit, 0);
-	pg_atomic_write_u64(&SharedStats->skip_init, 0);
 	pg_atomic_write_u64(&SharedStats->skip_new, 0);
-	pg_atomic_write_u64(&SharedStats->skip_fpw, 0);
-	pg_atomic_write_u64(&SharedStats->skip_rep, 0);
+	pg_atomic_write_u64(&SharedStats->sync_read, 0);
+	pg_atomic_write_u64(&SharedStats->lock_fpi, 0);
+	pg_atomic_write_u64(&SharedStats->lock_init, 0);
 }
-
 
 /*
  * Called when any GUC is changed that affects prefetching.
@@ -371,6 +222,7 @@ XLogPrefetcherAllocate(XLogReaderState *reader)
 
 	prefetcher = palloc0_object(XLogPrefetcher);
 	prefetcher->reader = reader;
+	prefetcher->io_limiter = &SharedStats->io_limiter_storage;
 
 	ctl.keysize = sizeof(RelFileLocator);
 	ctl.entrysize = sizeof(XLogPrefetcherFilter);
@@ -378,12 +230,49 @@ XLogPrefetcherAllocate(XLogReaderState *reader)
 										   &ctl, HASH_ELEM | HASH_BLOBS);
 	dlist_init(&prefetcher->filter_queue);
 
-	SharedStats->wal_distance = 0;
-	SharedStats->block_distance = 0;
-	SharedStats->io_depth = 0;
+	buffer_queue_init(&prefetcher->start_lock_buffers, 16);
 
-	/* First usage will cause streaming_read to be allocated. */
-	prefetcher->reconfigure_count = XLogPrefetchReconfigureCount - 1;
+	SharedStats->wal_distance = 0;
+
+	/*
+	 * Configure the I/O limits that would normally apply to a single
+	 * READ_STREAM_MAINTENANCE stream.  ReadStreamPool will pass this down to
+	 * all member streams.
+	 *
+	 * We'll also respect the pin limit while dealing directly with pages that
+	 * will be initialized directly by recovery.
+	 *
+	 * XXX Probably need a better way to initialize this. XXX Need to pick up
+	 * ALTER SYSTEM changes.
+	 */
+	memset(prefetcher->io_limiter, 0, sizeof(*prefetcher->io_limiter));
+	prefetcher->io_limiter->max_ios = maintenance_io_concurrency;
+	prefetcher->io_limiter->max_buffers =
+		(maintenance_io_concurrency + 1) * io_combine_limit;
+
+	/*
+	 * XLogPrefetcherNextBlock() reads the WAL with XLogReader, which uses a
+	 * callback to fetch WAL pages.  The callback used meets the requirements
+	 * for READ_STREAM_USE_BATCHING environment.  (We'd need to think about
+	 * that if changing the callback though, especially if it does AIO.)
+	 */
+	prefetcher->stream_pool = read_stream_pool_begin(READ_STREAM_POOL_IN_RECOVERY |
+													 READ_STREAM_POOL_MAINTENANCE |
+													 READ_STREAM_POOL_USE_BATCHING,
+													 recovery_prefetch_streams,
+													 recovery_prefetch_buffers,
+													 XLogPrefetcherNextBlock,
+													 prefetcher);
+	read_stream_pool_bind_io_limiter(prefetcher->stream_pool,
+									 prefetcher->io_limiter);
+	read_stream_pool_set_stats_storage(prefetcher->stream_pool,
+									   SharedStats->stats_storage,
+									   lengthof(SharedStats->stats_storage));
+	read_stream_pool_enable_stats(prefetcher->stream_pool,
+								  recovery_prefetch_statistics);
+
+	/* Change counter for GUC parameters. */
+	prefetcher->reconfigure_count = XLogPrefetchReconfigureCount;
 
 	return prefetcher;
 }
@@ -394,7 +283,28 @@ XLogPrefetcherAllocate(XLogReaderState *reader)
 void
 XLogPrefetcherFree(XLogPrefetcher *prefetcher)
 {
-	lrq_free(prefetcher->streaming_read);
+	/*
+	 * If we called StartLockForRedo() while reading ahead, but then were
+	 * promoted without ever replaying the record that was expected to call
+	 * CompleteLockForRedo(), cancel that.  This clears the
+	 * BM_RECOVERY_WILL_INIT flags (which have no effect on a primary but it's
+	 * good to be tidy), and more importanty releases the pins.
+	 */
+	while (!buffer_queue_is_empty(&prefetcher->start_lock_buffers))
+	{
+		Buffer		abandoned;
+
+		abandoned = buffer_queue_dequeue(&prefetcher->start_lock_buffers);
+		CancelLockBufferForRedo(abandoned);
+		io_limiter_decrement_buffers(prefetcher->io_limiter);
+	}
+
+	/*
+	 * Similarly, ReadStream shutdown waits for outstanding (abandoned) IOs
+	 * and releases the pins on any unconsumed buffers.
+	 */
+	read_stream_pool_end(prefetcher->stream_pool);
+
 	hash_destroy(prefetcher->filter_table);
 	pfree(prefetcher);
 }
@@ -409,61 +319,15 @@ XLogPrefetcherGetReader(XLogPrefetcher *prefetcher)
 }
 
 /*
- * Update the statistics visible in the pg_stat_recovery_prefetch view.
+ * A ReadStreamPool callback that generates a stream of block references by
+ * looking ahead in the WAL, which XLogPrefetcherReadRecord() will later
+ * consume.
  */
-void
-XLogPrefetcherComputeStats(XLogPrefetcher *prefetcher)
+static SMgrBlock
+XLogPrefetcherNextBlock(ReadStreamPool *stream_pool,
+						void *callback_private_data)
 {
-	uint32		io_depth;
-	uint32		completed;
-	int64		wal_distance;
-
-
-	/* How far ahead of replay are we now? */
-	if (prefetcher->reader->decode_queue_tail)
-	{
-		wal_distance =
-			prefetcher->reader->decode_queue_tail->lsn -
-			prefetcher->reader->decode_queue_head->lsn;
-	}
-	else
-	{
-		wal_distance = 0;
-	}
-
-	/* How many IOs are currently in flight and completed? */
-	io_depth = lrq_inflight(prefetcher->streaming_read);
-	completed = lrq_completed(prefetcher->streaming_read);
-
-	/* Update the instantaneous stats visible in pg_stat_recovery_prefetch. */
-	SharedStats->io_depth = io_depth;
-	SharedStats->block_distance = io_depth + completed;
-	SharedStats->wal_distance = wal_distance;
-
-	prefetcher->next_stats_shm_lsn =
-		prefetcher->reader->ReadRecPtr + XLOGPREFETCHER_STATS_DISTANCE;
-}
-
-/*
- * A callback that examines the next block reference in the WAL, and possibly
- * starts an IO so that a later read will be fast.
- *
- * Returns LRQ_NEXT_AGAIN if no more WAL data is available yet.
- *
- * Returns LRQ_NEXT_IO if the next block reference is for a main fork block
- * that isn't in the buffer pool, and the kernel has been asked to start
- * reading it to make a future read system call faster. An LSN is written to
- * *lsn, and the I/O will be considered to have completed once that LSN is
- * replayed.
- *
- * Returns LRQ_NEXT_NO_IO if we examined the next block reference and found
- * that it was already in the buffer pool, or we decided for various reasons
- * not to prefetch.
- */
-static LsnReadQueueNextStatus
-XLogPrefetcherNextBlock(uintptr_t pgsr_private, XLogRecPtr *lsn)
-{
-	XLogPrefetcher *prefetcher = (XLogPrefetcher *) pgsr_private;
+	XLogPrefetcher *prefetcher = (XLogPrefetcher *) callback_private_data;
 	XLogReaderState *reader = prefetcher->reader;
 	XLogRecPtr	replaying_lsn = reader->ReadRecPtr;
 
@@ -474,6 +338,8 @@ XLogPrefetcherNextBlock(uintptr_t pgsr_private, XLogRecPtr *lsn)
 	for (;;)
 	{
 		DecodedXLogRecord *record;
+		uint8		rmid;
+		uint8		record_type;
 
 		/* Try to read a new future record, if we don't already have one. */
 		if (prefetcher->record == NULL)
@@ -490,7 +356,7 @@ XLogPrefetcherNextBlock(uintptr_t pgsr_private, XLogRecPtr *lsn)
 
 			/* Readahead is disabled until we replay past a certain point. */
 			if (nonblocking && replaying_lsn <= prefetcher->no_readahead_until)
-				return LRQ_NEXT_AGAIN;
+				return read_stream_pool_pause(stream_pool);
 
 			record = XLogReadAhead(prefetcher->reader, nonblocking);
 			if (record == NULL)
@@ -504,23 +370,21 @@ XLogPrefetcherNextBlock(uintptr_t pgsr_private, XLogRecPtr *lsn)
 					prefetcher->no_readahead_until =
 						prefetcher->reader->decode_queue_tail->lsn;
 
-				return LRQ_NEXT_AGAIN;
-			}
-
-			/*
-			 * If prefetching is disabled, we don't need to analyze the record
-			 * or issue any prefetches.  We just need to cause one record to
-			 * be decoded.
-			 */
-			if (!RecoveryPrefetchEnabled())
-			{
-				*lsn = InvalidXLogRecPtr;
-				return LRQ_NEXT_NO_IO;
+				return read_stream_pool_pause(stream_pool);
 			}
 
 			/* We have a new record to process. */
+			SharedStats->wal_distance = record->lsn - replaying_lsn;;
 			prefetcher->record = record;
 			prefetcher->next_block_id = 0;
+
+			/*
+			 * If prefetching is disabled, we don't need to analyze the
+			 * record.  We just needed to cause one record to be decoded, so
+			 * we can give up now.
+			 */
+			if (!RecoveryPrefetchEnabled())
+				return read_stream_pool_pause(prefetcher->stream_pool);
 		}
 		else
 		{
@@ -528,15 +392,15 @@ XLogPrefetcherNextBlock(uintptr_t pgsr_private, XLogRecPtr *lsn)
 			record = prefetcher->record;
 		}
 
+		rmid = record->header.xl_rmid;
+		record_type = record->header.xl_info & ~XLR_INFO_MASK;
+
 		/*
 		 * Check for operations that require us to filter out block ranges, or
 		 * pause readahead completely.
 		 */
 		if (replaying_lsn < record->lsn)
 		{
-			uint8		rmid = record->header.xl_rmid;
-			uint8		record_type = record->header.xl_info & ~XLR_INFO_MASK;
-
 			if (rmid == RM_XLOG_ID)
 			{
 				if (record_type == XLOG_CHECKPOINT_SHUTDOWN ||
@@ -588,6 +452,51 @@ XLogPrefetcherNextBlock(uintptr_t pgsr_private, XLogRecPtr *lsn)
 						 rlocator.dbOid,
 						 LSN_FORMAT_ARGS(record->lsn));
 #endif
+
+					/*
+					 * Don't prefetch anything in the source database either,
+					 * because FlushDatabaseBuffers() doesn't like to see any
+					 * pinned buffers.
+					 */
+					rlocator.dbOid = xlrec->src_db_id;
+					XLogPrefetcherAddFilter(prefetcher, rlocator, 0, record->lsn);
+
+#ifdef XLOGPREFETCHER_DEBUG_LEVEL
+					elog(XLOGPREFETCHER_DEBUG_LEVEL,
+						 "suppressing prefetch in database %u until %X/%X is replayed due to raw file copy",
+						 rlocator.dbOid,
+						 LSN_FORMAT_ARGS(record->lsn));
+#endif
+				}
+				else if (record_type == XLOG_DBASE_CREATE_WAL_LOG)
+				{
+					xl_dbase_create_wal_log_rec *xlrec =
+						(xl_dbase_create_wal_log_rec *) record->main_data;
+					RelFileLocator rlocator =
+					{InvalidOid, xlrec->db_id, InvalidRelFileNumber};
+
+					/*
+					 * As above, we don't want to pin buffers on the other
+					 * side of a DROP, CREATE DATABASE sequence that recycles
+					 * database OIDs.
+					 */
+					XLogPrefetcherAddFilter(prefetcher, rlocator, 0, record->lsn);
+				}
+				else if (record_type == XLOG_DBASE_DROP)
+				{
+					xl_dbase_drop_rec *xlrec =
+						(xl_dbase_drop_rec *) record->main_data;
+					RelFileLocator rlocator =
+					{InvalidOid, xlrec->db_id, InvalidRelFileNumber};
+
+					/*
+					 * XLOG_DBASE_DROP can be used while moving between
+					 * tablespaces, and in that case it invalidates buffers
+					 * from all tablespaces.  That means that we also have to
+					 * wait for the drop before prefetching anything in this
+					 * whole DB.
+					 */
+					XLogPrefetcherAddFilter(prefetcher, rlocator, 0, record->lsn);
 				}
 			}
 			else if (rmid == RM_SMGR_ID)
@@ -606,6 +515,10 @@ XLogPrefetcherNextBlock(uintptr_t pgsr_private, XLogRecPtr *lsn)
 						 * relfilenumber is reused.  This also avoids the need
 						 * to discover the problem via extra syscalls that
 						 * report ENOENT.
+						 *
+						 * XXX I *think* this filtering is no longer needed:
+						 * any new pages will surely take the
+						 * BKPBLOCK_WILL_INIT path?  Needs some analysis!
 						 */
 						XLogPrefetcherAddFilter(prefetcher, xlrec->rlocator, 0,
 												record->lsn);
@@ -627,7 +540,8 @@ XLogPrefetcherNextBlock(uintptr_t pgsr_private, XLogRecPtr *lsn)
 
 					/*
 					 * Don't consider prefetching anything in the truncated
-					 * range until the truncation has been performed.
+					 * range until the truncation has been performed, because
+					 * the pins would get in the way of the truncation.
 					 */
 					XLogPrefetcherAddFilter(prefetcher, xlrec->rlocator,
 											xlrec->blkno,
@@ -644,6 +558,20 @@ XLogPrefetcherNextBlock(uintptr_t pgsr_private, XLogRecPtr *lsn)
 #endif
 				}
 			}
+			else if (rmid == RM_XACT_ID)
+			{
+				/*
+				 * XXX If this is a COMMIT/ABORT that drops relations, we
+				 * could scan "xlocators" and tell ReadStreamPool to close
+				 * them.  That doesn't seem to be strictly required for
+				 * correctness: invalidation will release files the
+				 * SMgrRelation holds, so if a new generation of the same
+				 * relfilenode number is born fast enough to matter, we won't
+				 * confuse them.  ReadStreamPool will soon unpin the
+				 * SMgrRelation objects when its streams are switched to new
+				 * relations.
+				 */
+			}
 		}
 
 		/* Scan the block references, starting where we left off last time. */
@@ -652,69 +580,36 @@ XLogPrefetcherNextBlock(uintptr_t pgsr_private, XLogRecPtr *lsn)
 			int			block_id = prefetcher->next_block_id++;
 			DecodedBkpBlock *block = &record->blocks[block_id];
 			SMgrRelation reln;
-			PrefetchBufferResult result;
 
 			if (!block->in_use)
 				continue;
 
 			Assert(!BufferIsValid(block->prefetch_buffer));
+			Assert(!block->prefetch_buffer_streamed);
 
 			/*
-			 * Record the LSN of this record.  When it's replayed,
-			 * LsnReadQueue will consider any IOs submitted for earlier LSNs
-			 * to be finished.
+			 * We only stream the main fork for now.  Other forks could
+			 * benefit, but require RBM_ZERO_ON_ERROR and have unusual logging
+			 * protocols.
 			 */
-			*lsn = record->lsn;
-
-			/* We don't try to prefetch anything but the main fork for now. */
 			if (block->forknum != MAIN_FORKNUM)
-			{
-				return LRQ_NEXT_NO_IO;
-			}
+				continue;
 
 			/*
-			 * If there is a full page image attached, we won't be reading the
-			 * page, so don't bother trying to prefetch.
+			 * FPI_FOR_HINT is special, with full_page_writes = off and
+			 * wal_log_hints = true, the record is solely used to include
+			 * knowledge about modified blocks in the WAL.
 			 */
-			if (block->has_image)
-			{
-				XLogPrefetchIncrement(&SharedStats->skip_fpw);
-				return LRQ_NEXT_NO_IO;
-			}
-
-			/* There is no point in reading a page that will be zeroed. */
-			if (block->flags & BKPBLOCK_WILL_INIT)
-			{
-				XLogPrefetchIncrement(&SharedStats->skip_init);
-				return LRQ_NEXT_NO_IO;
-			}
+			if (rmid == RM_XLOG_ID && record_type == XLOG_FPI_FOR_HINT &&
+				!block->has_image)
+				continue;
 
 			/* Should we skip prefetching this block due to a filter? */
 			if (XLogPrefetcherIsFiltered(prefetcher, block->rlocator, block->blkno))
 			{
 				XLogPrefetchIncrement(&SharedStats->skip_new);
-				return LRQ_NEXT_NO_IO;
+				continue;
 			}
-
-			/* There is no point in repeatedly prefetching the same block. */
-			for (int i = 0; i < XLOGPREFETCHER_SEQ_WINDOW_SIZE; ++i)
-			{
-				if (block->blkno == prefetcher->recent_block[i] &&
-					RelFileLocatorEquals(block->rlocator, prefetcher->recent_rlocator[i]))
-				{
-					/*
-					 * XXX If we also remembered where it was, we could set
-					 * recent_buffer so that recovery could skip smgropen()
-					 * and a buffer table lookup.
-					 */
-					XLogPrefetchIncrement(&SharedStats->skip_rep);
-					return LRQ_NEXT_NO_IO;
-				}
-			}
-			prefetcher->recent_rlocator[prefetcher->recent_idx] = block->rlocator;
-			prefetcher->recent_block[prefetcher->recent_idx] = block->blkno;
-			prefetcher->recent_idx =
-				(prefetcher->recent_idx + 1) % XLOGPREFETCHER_SEQ_WINDOW_SIZE;
 
 			/*
 			 * We could try to have a fast path for repeated references to the
@@ -743,7 +638,7 @@ XLogPrefetcherNextBlock(uintptr_t pgsr_private, XLogRecPtr *lsn)
 				XLogPrefetcherAddFilter(prefetcher, block->rlocator, 0,
 										record->lsn);
 				XLogPrefetchIncrement(&SharedStats->skip_new);
-				return LRQ_NEXT_NO_IO;
+				continue;
 			}
 
 			/*
@@ -765,41 +660,51 @@ XLogPrefetcherNextBlock(uintptr_t pgsr_private, XLogRecPtr *lsn)
 				XLogPrefetcherAddFilter(prefetcher, block->rlocator, block->blkno,
 										record->lsn);
 				XLogPrefetchIncrement(&SharedStats->skip_new);
-				return LRQ_NEXT_NO_IO;
+				continue;
 			}
 
-			/* Try to initiate prefetching. */
-			result = PrefetchSharedBuffer(reln, block->forknum, block->blkno);
-			if (BufferIsValid(result.recent_buffer))
+			/*
+			 * If there's an FPI or redo is going to initialize the page
+			 * without reading from disk, avoid reading from disk here.
+			 * XLogReadBufferForRedo() will perform the second part of this.
+			 *
+			 * XXX How can we move this up so that it is the usual case for
+			 * new blocks created in a table?
+			 */
+			if (block->apply_image || (block->flags & BKPBLOCK_WILL_INIT))
 			{
-				/* Cache hit, nothing to do. */
-				XLogPrefetchIncrement(&SharedStats->hit);
-				block->prefetch_buffer = result.recent_buffer;
-				return LRQ_NEXT_NO_IO;
+				block->prefetch_buffer = StartLockBufferForRedo(reln,
+																block->forknum,
+																block->blkno,
+																NULL);
+
+				/* Remember operation, for XLogPrefetcherFree() to cancel. */
+				buffer_queue_enqueue(&prefetcher->start_lock_buffers,
+									 block->prefetch_buffer);
+
+				if (block->apply_image)
+					XLogPrefetchIncrement(&SharedStats->lock_fpi);
+				else
+					XLogPrefetchIncrement(&SharedStats->lock_init);
+
+				/* Count this pin, and stop here if we've hit the limit. */
+				if (io_limiter_increment_buffers(prefetcher->io_limiter))
+					return read_stream_pool_pause(prefetcher->stream_pool);
+
+				continue;
 			}
-			else if (result.initiated_io)
+
+			/*
+			 * Tell XLogPrefetcherReadRecord() to call
+			 * read_stream_pool_next_buffer() to obtain the buffer just before
+			 * replay.
+			 */
+			block->prefetch_buffer_streamed = true;
+
+			return (SMgrBlock)
 			{
-				/* Cache miss, I/O (presumably) started. */
-				XLogPrefetchIncrement(&SharedStats->prefetch);
-				block->prefetch_buffer = InvalidBuffer;
-				return LRQ_NEXT_IO;
-			}
-			else if ((io_direct_flags & IO_DIRECT_DATA) == 0)
-			{
-				/*
-				 * This shouldn't be possible, because we already determined
-				 * that the relation exists on disk and is big enough.
-				 * Something is wrong with the cache invalidation for
-				 * smgrexists(), smgrnblocks(), or the file was unlinked or
-				 * truncated beneath our feet?
-				 */
-				elog(ERROR,
-					 "could not prefetch relation %u/%u/%u block %u",
-					 reln->smgr_rlocator.locator.spcOid,
-					 reln->smgr_rlocator.locator.dbOid,
-					 reln->smgr_rlocator.locator.relNumber,
-					 block->blkno);
-			}
+				reln, block->forknum, block->blkno
+			};
 		}
 
 		/*
@@ -815,7 +720,7 @@ XLogPrefetcherNextBlock(uintptr_t pgsr_private, XLogRecPtr *lsn)
 		 */
 		if (prefetcher->reader->decode_queue_tail &&
 			prefetcher->reader->decode_queue_tail->lsn == prefetcher->begin_ptr)
-			return LRQ_NEXT_AGAIN;
+			return read_stream_pool_pause(prefetcher->stream_pool);
 
 		/* Advance to the next record. */
 		prefetcher->record = NULL;
@@ -824,32 +729,144 @@ XLogPrefetcherNextBlock(uintptr_t pgsr_private, XLogRecPtr *lsn)
 }
 
 /*
- * Expose statistics about recovery prefetching.
+ * Expose statistics about recovery prefetching in one summary row.
  */
 Datum
 pg_stat_get_recovery_prefetch(PG_FUNCTION_ARGS)
 {
-#define PG_STAT_GET_RECOVERY_PREFETCH_COLS 10
+#define PG_STAT_GET_RECOVERY_PREFETCH_COLS 16
 	ReturnSetInfo *rsinfo = (ReturnSetInfo *) fcinfo->resultinfo;
 	Datum		values[PG_STAT_GET_RECOVERY_PREFETCH_COLS];
 	bool		nulls[PG_STAT_GET_RECOVERY_PREFETCH_COLS];
+	int			c = 0;
 
 	InitMaterializedSRF(fcinfo, 0);
 
 	for (int i = 0; i < PG_STAT_GET_RECOVERY_PREFETCH_COLS; ++i)
 		nulls[i] = false;
 
-	values[0] = TimestampTzGetDatum(pg_atomic_read_u64(&SharedStats->reset_time));
-	values[1] = Int64GetDatum(pg_atomic_read_u64(&SharedStats->prefetch));
-	values[2] = Int64GetDatum(pg_atomic_read_u64(&SharedStats->hit));
-	values[3] = Int64GetDatum(pg_atomic_read_u64(&SharedStats->skip_init));
-	values[4] = Int64GetDatum(pg_atomic_read_u64(&SharedStats->skip_new));
-	values[5] = Int64GetDatum(pg_atomic_read_u64(&SharedStats->skip_fpw));
-	values[6] = Int64GetDatum(pg_atomic_read_u64(&SharedStats->skip_rep));
-	values[7] = Int32GetDatum(SharedStats->wal_distance);
-	values[8] = Int32GetDatum(SharedStats->block_distance);
-	values[9] = Int32GetDatum(SharedStats->io_depth);
+	values[c++] = TimestampTzGetDatum(pg_atomic_read_u64(&SharedStats->reset_time));
+	values[c++] = Int32GetDatum(SharedStats->wal_distance);
+	values[c++] = Int32GetDatum(SharedStats->io_limiter_storage.buffers);
+	values[c++] = Int32GetDatum(SharedStats->io_limiter_storage.ios);
+	values[c++] = Int64GetDatum(pg_atomic_read_u64(&SharedStats->skip_new));
+	values[c++] = Int64GetDatum(pg_atomic_read_u64(&SharedStats->sync_read));
+	values[c++] = Int64GetDatum(pg_atomic_read_u64(&SharedStats->lock_fpi));
+	values[c++] = Int64GetDatum(pg_atomic_read_u64(&SharedStats->lock_init));
+
+	if (!recovery_prefetch_statistics)
+	{
+		while (c < PG_STAT_GET_RECOVERY_PREFETCH_COLS)
+			nulls[c++] = true;
+	}
+	else
+	{
+		ReadStreamPoolStats stats;
+
+		read_stream_pool_get_aggregated_stats(&stats,
+											  SharedStats->stats_storage,
+											  lengthof(SharedStats->stats_storage));
+
+		values[c++] = Int64GetDatum(stats.io_stats.prefetch_count -
+									stats.io_stats.io_nblocks);
+		values[c++] = stats.reorder_stats.clone;
+		values[c++] = Int64GetDatum(stats.io_stats.io_nblocks);
+		values[c++] = Int64GetDatum(stats.io_stats.io_count);
+		values[c++] = Int64GetDatum(stats.io_stats.wait_count);
+		if (stats.io_stats.prefetch_count == 0)
+			nulls[c++] = true;
+		else
+			values[c++] =
+				Float8GetDatum((double) stats.io_stats.distance_sum /
+							   (double) stats.io_stats.prefetch_count);
+		if (stats.io_stats.io_count == 0)
+		{
+			nulls[c++] = true;
+			nulls[c++] = true;
+		}
+		else
+		{
+			values[c++] =
+				Float8GetDatum((double) stats.io_stats.io_in_progress /
+							   (double) stats.io_stats.io_count);
+			values[c++] =
+				Float8GetDatum((double) stats.io_stats.io_nblocks /
+							   (double) stats.io_stats.io_count);
+		}
+	}
+	Assert(c == lengthof(values));
 	tuplestore_putvalues(rsinfo->setResult, rsinfo->setDesc, values, nulls);
+
+	return (Datum) 0;
+}
+
+/*
+ * Expose statistics about recovery prefetching streams.
+ */
+Datum
+pg_stat_get_recovery_prefetch_streams(PG_FUNCTION_ARGS)
+{
+#define PG_STAT_GET_RECOVERY_PREFETCH_STREAMS_COLS 13
+	ReturnSetInfo *rsinfo = (ReturnSetInfo *) fcinfo->resultinfo;
+	ReadStreamPoolStats streams[lengthof(SharedStats->stats_storage)];
+	size_t		count;
+
+	count =
+		read_stream_pool_get_stream_stats(streams,
+										  SharedStats->stats_storage,
+										  lengthof(SharedStats->stats_storage));
+
+	InitMaterializedSRF(fcinfo, 0);
+
+	for (int i = 0; i < count; ++i)
+	{
+		Datum		values[PG_STAT_GET_RECOVERY_PREFETCH_STREAMS_COLS];
+		bool		nulls[lengthof(values)] = {0};
+		int			c = 0;
+
+		values[c++] = ObjectIdGetDatum(streams[i].rlocator.dbOid);
+		values[c++] = ObjectIdGetDatum(streams[i].rlocator.spcOid);
+		values[c++] = ObjectIdGetDatum(streams[i].rlocator.relNumber);
+		values[c++] = Int32GetDatum(streams[i].forknum);
+		values[c++] = Int64GetDatum(streams[i].switches);
+
+		if (!recovery_prefetch_statistics)
+		{
+			while (c < PG_STAT_GET_RECOVERY_PREFETCH_STREAMS_COLS)
+				nulls[c++] = true;
+		}
+		else
+		{
+			values[c++] = Int64GetDatum(streams[i].io_stats.prefetch_count -
+										streams[i].io_stats.io_nblocks);
+			values[c++] = streams[i].reorder_stats.clone;
+			values[c++] = Int64GetDatum(streams[i].io_stats.io_nblocks);
+			values[c++] = Int64GetDatum(streams[i].io_stats.io_count);
+			values[c++] = Int64GetDatum(streams[i].io_stats.wait_count);
+			if (streams[i].io_stats.prefetch_count == 0)
+				nulls[c++] = true;
+			else
+				values[c++] =
+					Float8GetDatum((double) streams[i].io_stats.distance_sum /
+								   (double) streams[i].io_stats.prefetch_count);
+			if (streams[i].io_stats.io_count == 0)
+			{
+				nulls[c++] = true;
+				nulls[c++] = true;
+			}
+			else
+			{
+				values[c++] =
+					Float8GetDatum((double) streams[i].io_stats.io_in_progress /
+								   (double) streams[i].io_stats.io_count);
+				values[c++] =
+					Float8GetDatum((double) streams[i].io_stats.io_nblocks /
+								   (double) streams[i].io_stats.io_count);
+			}
+			Assert(c == lengthof(values));
+		}
+		tuplestore_putvalues(rsinfo->setResult, rsinfo->setDesc, values, nulls);
+	}
 
 	return (Datum) 0;
 }
@@ -967,8 +984,9 @@ XLogPrefetcherIsFiltered(XLogPrefetcher *prefetcher, RelFileLocator rlocator,
 void
 XLogPrefetcherBeginRead(XLogPrefetcher *prefetcher, XLogRecPtr recPtr)
 {
-	/* This will forget about any in-flight IO. */
+	/* This will complete and then forget about any in-flight IO. */
 	prefetcher->reconfigure_count--;
+	read_stream_pool_reset(prefetcher->stream_pool);
 
 	/* Book-keeping to avoid readahead on first read. */
 	prefetcher->begin_ptr = recPtr;
@@ -992,35 +1010,39 @@ XLogPrefetcherReadRecord(XLogPrefetcher *prefetcher, char **errmsg)
 	DecodedXLogRecord *record;
 	XLogRecPtr	replayed_up_to;
 
+#ifdef USE_ASSERT_CHECKING
+
+	/*
+	 * Individual redo routines should have called XLogReadBufferForRedo() for
+	 * all registered buffers.  If they failed to do that, then we might have
+	 * buffers pinned during prefetching and now leaked.
+	 *
+	 * XXX Or if redo routines are allowed to ignoring blocks that were
+	 * referenced in the WAL, we'll need a loop here to unpin them.  For now
+	 * that doesn't seem to be the case, so this is an assertion.
+	 */
+	if (prefetcher->reader->record)
+	{
+		DecodedXLogRecord *last_record = prefetcher->reader->record;
+
+		for (int i = 0; i <= last_record->max_block_id; ++i)
+		{
+			if (last_record->blocks[i].in_use &&
+				BufferIsValid(last_record->blocks[i].prefetch_buffer))
+				elog(ERROR,
+					 "redo routine did not read buffer pinned by prefetcher, LSN %X/%X",
+					 LSN_FORMAT_ARGS(last_record->lsn));
+		}
+	}
+#endif
+
 	/*
 	 * See if it's time to reset the prefetching machinery, because a relevant
 	 * GUC was changed.
 	 */
 	if (unlikely(XLogPrefetchReconfigureCount != prefetcher->reconfigure_count))
 	{
-		uint32		max_distance;
-		uint32		max_inflight;
-
-		if (prefetcher->streaming_read)
-			lrq_free(prefetcher->streaming_read);
-
-		if (RecoveryPrefetchEnabled())
-		{
-			Assert(maintenance_io_concurrency > 0);
-			max_inflight = maintenance_io_concurrency;
-			max_distance = max_inflight * XLOGPREFETCHER_DISTANCE_MULTIPLIER;
-		}
-		else
-		{
-			max_inflight = 1;
-			max_distance = 1;
-		}
-
-		prefetcher->streaming_read = lrq_alloc(max_distance,
-											   max_inflight,
-											   (uintptr_t) prefetcher,
-											   XLogPrefetcherNextBlock);
-
+		/* XXX adjust prefetcher->stream_pool here! */
 		prefetcher->reconfigure_count = XLogPrefetchReconfigureCount;
 	}
 
@@ -1038,25 +1060,19 @@ XLogPrefetcherReadRecord(XLogPrefetcher *prefetcher, char **errmsg)
 	XLogPrefetcherCompleteFilters(prefetcher, replayed_up_to);
 
 	/*
-	 * All IO initiated by earlier WAL is now completed.  This might trigger
-	 * further prefetching.
-	 */
-	lrq_complete_lsn(prefetcher->streaming_read, replayed_up_to);
-
-	/*
-	 * If there's nothing queued yet, then start prefetching to cause at least
-	 * one record to be queued.
+	 * If there's nothing queued yet, then start prefetching.  Normally this
+	 * happens automatically, but since we need the callback to run to begin
+	 * making progress we force that here.
 	 */
 	if (!XLogReaderHasQueuedRecordOrError(prefetcher->reader))
 	{
-		Assert(lrq_inflight(prefetcher->streaming_read) == 0);
-		Assert(lrq_completed(prefetcher->streaming_read) == 0);
-		lrq_prefetch(prefetcher->streaming_read);
+		read_stream_pool_resume(prefetcher->stream_pool);
+		read_stream_pool_route_block(prefetcher->stream_pool);
 	}
 
 	/* Read the next record. */
 	record = XLogNextRecord(prefetcher->reader, errmsg);
-	if (!record)
+	if (record == NULL)
 		return NULL;
 
 	/*
@@ -1075,36 +1091,107 @@ XLogPrefetcherReadRecord(XLogPrefetcher *prefetcher, char **errmsg)
 		prefetcher->record = NULL;
 
 	/*
-	 * See if it's time to compute some statistics, because enough WAL has
-	 * been processed.
+	 * Scan all block references for prefetching operations that need to be
+	 * completed, and make the resulting buffers available to
+	 * XLogReadBufferForRedo().
 	 */
-	if (unlikely(record->lsn >= prefetcher->next_stats_shm_lsn))
-		XLogPrefetcherComputeStats(prefetcher);
+	for (int block_id = 0; block_id <= record->max_block_id; ++block_id)
+	{
+		DecodedBkpBlock *block = &record->blocks[block_id];
+		Buffer		buffer;
+
+		if (!block->in_use)
+			continue;
+
+		/* Prefetched called StartLockBufferForRedo()? */
+		if (block->prefetch_buffer != InvalidBuffer)
+		{
+			Assert(!block->prefetch_buffer_streamed);
+			Assert(block->apply_image || (block->flags & BKPBLOCK_WILL_INIT));
+
+			/*
+			 * Transfer ownership of this pinned buffer to the redo record. It
+			 * must call XLogReadBufferForRedoExtended(), which will call
+			 * CompleteLockBufferForRedo().
+			 *
+			 * (The other possibility was cancellation in XLogPrefetcherFree()
+			 * if the record we analyzed was never actually replayed due to
+			 * promotion, hence need for this queue.)
+			 */
+			Assert(!buffer_queue_is_empty(&prefetcher->start_lock_buffers));
+			Assert(buffer_queue_peek(&prefetcher->start_lock_buffers) ==
+				   block->prefetch_buffer);
+
+			buffer_queue_dequeue(&prefetcher->start_lock_buffers);
+			io_limiter_decrement_buffers(prefetcher->io_limiter);
+			continue;
+		}
+
+		/*
+		 * Not prefetched for some reason?  XLogReadBufferForRedo() will have
+		 * to read the block synchronously if it's not in the buffer pool.
+		 */
+		if (!block->prefetch_buffer_streamed)
+		{
+			XLogPrefetchIncrement(&SharedStats->sync_read);
+			continue;
+		}
+
+		/*
+		 * Complete any IO that is still running, and store a buffer for
+		 * XLogReadBufferForRedo() to return.
+		 *
+		 * (As with the StartLockBufferForRedo() case above, the other
+		 * possibility was that the stream would release the buffer in
+		 * XLogPrefetcherFree(), if we'd been promoted instead of replaying
+		 * this record.)
+		 */
+		buffer = read_stream_pool_next_buffer(prefetcher->stream_pool);
+		if (buffer == InvalidBuffer)
+			elog(PANIC, "unexpectedly ran out of buffers in read stream pool");
+		block->prefetch_buffer = buffer;
+		block->prefetch_buffer_streamed = false;
+
+#ifdef USE_ASSERT_CHECKING
+		{
+			RelFileLocator rlocator;
+			ForkNumber	forknum;
+			BlockNumber blocknum;
+
+			/* It has better be for the block we expected. */
+			BufferGetTag(buffer, &rlocator, &forknum, &blocknum);
+			Assert(RelFileLocatorEquals(rlocator, block->rlocator));
+			Assert(forknum == block->forknum);
+			Assert(blocknum == block->blkno);
+		}
+#endif
+	}
 
 	Assert(record == prefetcher->reader->record);
 
 	return &record->header;
 }
 
-bool
-check_recovery_prefetch(int *new_value, void **extra, GucSource source)
-{
-#ifndef USE_PREFETCH
-	if (*new_value == RECOVERY_PREFETCH_ON)
-	{
-		GUC_check_errdetail("\"recovery_prefetch\" is not supported on platforms that lack support for issuing read-ahead advice.");
-		return false;
-	}
-#endif
-
-	return true;
-}
-
 void
 assign_recovery_prefetch(int new_value, void *extra)
 {
-	/* Reconfigure prefetching, because a setting it depends on changed. */
 	recovery_prefetch = new_value;
+	if (AmStartupProcess())
+		XLogPrefetchReconfigure();
+}
+
+void
+assign_recovery_prefetch_streams(int new_value, void *extra)
+{
+	recovery_prefetch_streams = new_value;
+	if (AmStartupProcess())
+		XLogPrefetchReconfigure();
+}
+
+void
+assign_recovery_prefetch_statistics(bool new_value, void *extra)
+{
+	recovery_prefetch_statistics = new_value;
 	if (AmStartupProcess())
 		XLogPrefetchReconfigure();
 }

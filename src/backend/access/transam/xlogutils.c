@@ -368,13 +368,13 @@ XLogReadBufferForRedoExtended(XLogReaderState *record,
 	RelFileLocator rlocator;
 	ForkNumber	forknum;
 	BlockNumber blkno;
-	Buffer		prefetch_buffer;
+	Buffer		prefetched_buffer;
 	Page		page;
 	bool		zeromode;
 	bool		willinit;
 
 	if (!XLogRecGetBlockTagExtended(record, block_id, &rlocator, &forknum, &blkno,
-									&prefetch_buffer))
+									&prefetched_buffer))
 	{
 		/* Caller specified a bogus block_id */
 		elog(PANIC, "failed to locate backup block with ID %d in WAL record",
@@ -392,13 +392,48 @@ XLogReadBufferForRedoExtended(XLogReaderState *record,
 	if (!willinit && zeromode)
 		elog(PANIC, "block to be initialized in redo routine must be marked with WILL_INIT flag in the WAL record");
 
+#ifdef USE_ASSERT_CHECKING
+	if (BufferIsValid(prefetched_buffer) &&
+		!XLogRecBlockImageApply(record, block_id) &&
+		!willinit)
+	{
+		RelFileLocator xrlocator;
+		ForkNumber	xforknum;
+		BlockNumber xblocknum;
+
+		/* Prefetched buffer must match the WAL. */
+		BufferGetTag(prefetched_buffer, &xrlocator, &xforknum, &xblocknum);
+		Assert(RelFileLocatorEquals(xrlocator, rlocator));
+		Assert(xforknum == forknum);
+		Assert(xblocknum == blkno);
+	}
+#endif
+
 	/* If it has a full-page image and it should be restored, do it. */
 	if (XLogRecBlockImageApply(record, block_id))
 	{
 		Assert(XLogRecHasBlockImage(record, block_id));
-		*buf = XLogReadBufferExtended(rlocator, forknum, blkno,
-									  get_cleanup_lock ? RBM_ZERO_AND_CLEANUP_LOCK : RBM_ZERO_AND_LOCK,
-									  prefetch_buffer);
+		if (BufferIsValid(prefetched_buffer))
+		{
+			/*
+			 * The prefetcher called StartLockBufferInRecovery().  That pinned
+			 * the buffer (and marked it with BM_RECOVERY_WILL_INIT to prevent
+			 * recovery itself from reading it before now if there are
+			 * repeated references in the WAL).  This step acquires the lock.
+			 */
+			CompleteLockBufferForRedo(prefetched_buffer,
+									  get_cleanup_lock ?
+									  RBM_ZERO_AND_LOCK :
+									  RBM_ZERO_AND_CLEANUP_LOCK);
+			*buf = prefetched_buffer;
+		}
+		else
+		{
+			*buf = XLogReadBufferExtended(rlocator, forknum, blkno,
+										  get_cleanup_lock ?
+										  RBM_ZERO_AND_CLEANUP_LOCK :
+										  RBM_ZERO_AND_LOCK);
+		}
 		page = BufferGetPage(*buf);
 		if (!RestoreBlockImage(record, block_id, page))
 			ereport(ERROR,
@@ -431,7 +466,20 @@ XLogReadBufferForRedoExtended(XLogReaderState *record,
 	}
 	else
 	{
-		*buf = XLogReadBufferExtended(rlocator, forknum, blkno, mode, prefetch_buffer);
+		if (BufferIsValid(prefetched_buffer))
+		{
+			if (zeromode)
+			{
+				/*
+				 * Like the FPI case above, except here it's the redo routine
+				 * that tells us whether it wants a content or cleanup lock.
+				 */
+				CompleteLockBufferForRedo(prefetched_buffer, mode);
+			}
+			*buf = prefetched_buffer;
+		}
+		else
+			*buf = XLogReadBufferExtended(rlocator, forknum, blkno, mode);
 		if (BufferIsValid(*buf))
 		{
 			if (mode != RBM_ZERO_AND_LOCK && mode != RBM_ZERO_AND_CLEANUP_LOCK)
@@ -482,23 +530,13 @@ XLogReadBufferForRedoExtended(XLogReaderState *record,
  */
 Buffer
 XLogReadBufferExtended(RelFileLocator rlocator, ForkNumber forknum,
-					   BlockNumber blkno, ReadBufferMode mode,
-					   Buffer recent_buffer)
+					   BlockNumber blkno, ReadBufferMode mode)
 {
 	BlockNumber lastblock;
 	Buffer		buffer;
 	SMgrRelation smgr;
 
 	Assert(blkno != P_NEW);
-
-	/* Do we have a clue where the buffer might be already? */
-	if (BufferIsValid(recent_buffer) &&
-		mode == RBM_NORMAL &&
-		ReadRecentBuffer(rlocator, forknum, blkno, recent_buffer))
-	{
-		buffer = recent_buffer;
-		goto recent_buffer_fast_path;
-	}
 
 	/* Open the relation at smgr level */
 	smgr = smgropen(rlocator, INVALID_PROC_NUMBER);
@@ -543,7 +581,6 @@ XLogReadBufferExtended(RelFileLocator rlocator, ForkNumber forknum,
 									 mode);
 	}
 
-recent_buffer_fast_path:
 	if (mode == RBM_NORMAL)
 	{
 		/* check that page has been initialized */

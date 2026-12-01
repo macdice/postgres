@@ -747,7 +747,7 @@ InitWalRecovery(ControlFileData *ControlFile, bool *wasShutdown_ptr,
 			 * can't read the last checkpoint because this allows us to
 			 * simplify processing around checkpoints.
 			 */
-			ereport(FATAL,
+			ereport(PANIC,
 					errmsg("could not locate a valid checkpoint record at %X/%08X",
 						   LSN_FORMAT_ARGS(CheckPointLoc)));
 		}
@@ -1590,18 +1590,14 @@ ShutdownWalRecovery(void)
 {
 	char		recoveryPath[MAXPGPATH];
 
-	/* Final update of pg_stat_recovery_prefetch. */
-	XLogPrefetcherComputeStats(xlogprefetcher);
-
 	/* Shut down xlogreader */
 	if (readFile >= 0)
 	{
 		close(readFile);
 		readFile = -1;
 	}
-	pfree(xlogreader->private_data);
-	XLogReaderFree(xlogreader);
 	XLogPrefetcherFree(xlogprefetcher);
+	XLogReaderFree(xlogreader);
 
 	if (ArchiveRecoveryRequested)
 	{
@@ -2509,8 +2505,7 @@ verifyBackupPageConsistency(XLogReaderState *record)
 		 * temporary page.
 		 */
 		buf = XLogReadBufferExtended(rlocator, forknum, blkno,
-									 RBM_NORMAL_NO_LOG,
-									 InvalidBuffer);
+									 RBM_NORMAL_NO_LOG);
 		if (!BufferIsValid(buf))
 			continue;
 
@@ -4010,9 +4005,6 @@ WaitForWALToBecomeAvailable(XLogRecPtr RecPtr, bool randAccess,
 
 					/* Do any background tasks that might benefit us later. */
 					KnownAssignedTransactionIdsIdleMaintenance();
-
-					/* Update pg_stat_recovery_prefetch before sleeping. */
-					XLogPrefetcherComputeStats(xlogprefetcher);
 
 					/*
 					 * Wait for more WAL to arrive, when we will be woken
