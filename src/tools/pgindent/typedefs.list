@@ -1278,6 +1278,7 @@ INTERFACE_INFO
 IO
 IOContext
 IOFuncSelector
+IOLimiter
 IOObject
 IOOp
 IOStats

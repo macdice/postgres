@@ -148,6 +148,9 @@ struct ReadStream
 	 */
 	BlockNumber buffered_blocknum;
 
+	/* Optional external limit on lookahead resource consumption. */
+	IOLimiter  *io_limiter;
+
 	/*
 	 * The callback that will tell us which block numbers to read, and an
 	 * opaque pointer that will be pass to it for its own purposes.
@@ -490,6 +493,9 @@ read_stream_start_pending_read(ReadStream *stream)
 								 flags);
 	stream->pinned_buffers += nblocks;
 
+	if (stream->io_limiter)
+		stream->io_limiter->buffers += nblocks;
+
 	/* Remember whether we need to wait before returning this buffer. */
 	if (!need_wait)
 	{
@@ -601,6 +607,15 @@ read_stream_should_look_ahead(ReadStream *stream)
 
 	/* never start more IOs than our cap */
 	if (stream->ios_in_progress >= stream->max_ios)
+		return false;
+
+	/*
+	 * If bound to an IOLimiter, check it if prevents further resource
+	 * consumption.
+	 */
+	if (stream->io_limiter &&
+		stream->pinned_buffers > 0 &&
+		!io_limiter_can_start_buffer_io(stream->io_limiter))
 		return false;
 
 	/*
@@ -977,6 +992,7 @@ read_stream_begin_impl(int flags,
 	stream->seq_until_processed = InvalidBlockNumber;
 	stream->temporary = SmgrIsTemp(smgr);
 	stream->distance_decay_holdoff = 0;
+	stream->io_limiter = NULL;
 
 	/*
 	 * Skip the initial ramp-up phase if the caller says we're going to be
@@ -1418,6 +1434,9 @@ read_stream_next_buffer(ReadStream *stream, void **per_buffer_data)
 	Assert(stream->pinned_buffers > 0);
 	stream->pinned_buffers--;
 
+	if (stream->io_limiter)
+		io_limiter_decrement_buffers(stream->io_limiter);
+
 	/* Advance oldest buffer, with wrap-around. */
 	stream->oldest_buffer_index++;
 	if (stream->oldest_buffer_index == stream->queue_size)
@@ -1515,6 +1534,17 @@ read_stream_clear_strategy(ReadStream *stream)
 {
 	stream->source.strategy = NULL;
 	read_stream_source_changed(stream);
+}
+
+/*
+ * Bind to an IOLimiter.  This can be used to apply a shared limit on
+ * I/O-related resources consumed by lookahead across multiple streams, or
+ * other relevant components.
+ */
+void
+read_stream_bind_io_limiter(ReadStream *stream, IOLimiter *io_limiter)
+{
+	stream->io_limiter = io_limiter;
 }
 
 /*

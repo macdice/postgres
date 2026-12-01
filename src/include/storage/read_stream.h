@@ -15,6 +15,7 @@
 #define READ_STREAM_H
 
 #include "storage/bufmgr.h"
+#include "storage/io_limiter.h"
 #include "storage/smgr.h"
 
 /* Default tuning, reasonable for many users. */
@@ -104,6 +105,7 @@ extern void read_stream_switch_smgr_relation(ReadStream *stream,
 											 SMgrRelation smgr,
 											 char smgr_persistence,
 											 ForkNumber forknum);
+extern void read_stream_bind_io_limiter(ReadStream *stream, IOLimiter *io_limiter);
 extern BlockNumber read_stream_pause(ReadStream *stream);
 extern void read_stream_resume(ReadStream *stream);
 extern void read_stream_clear_strategy(ReadStream *stream);
