@@ -43,6 +43,7 @@
 #include "portability/instr_time.h"
 #include "postmaster/postmaster.h"	/* for MAX_BACKENDS */
 #include "storage/spin.h"
+#include "storage/block_sequencer.h"
 #include "tcop/tcopprot.h"
 #include "utils/array.h"
 #include "utils/builtins.h"
@@ -1743,4 +1744,16 @@ test_pg_locale_apis(PG_FUNCTION_ARGS)
 	test_case_mapping(locale);
 
 	PG_RETURN_VOID();
+}
+
+/*
+ * Test AIO code that is independent of io_method and doesn't require
+ * starting up a separate server, hence not in test/modules/test_aio.
+ */
+PG_FUNCTION_INFO_V1(test_block_sequencer);
+Datum
+test_block_sequencer(PG_FUNCTION_ARGS)
+{
+	block_sequencer_self_test();
+	return (Datum) 0;
 }

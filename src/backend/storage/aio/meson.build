@@ -7,6 +7,7 @@ backend_sources += files(
   'aio_init.c',
   'aio_io.c',
   'aio_target.c',
+  'block_sequencer.c',
   'buffer_assembler.c',
   'method_io_uring.c',
   'method_sync.c',
