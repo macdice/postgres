@@ -2557,6 +2557,10 @@ ReadNodeContext
 ReadReplicationSlotCmd
 ReadStream
 ReadStreamBlockNumberCB
+ReadStreamPool
+ReadStreamPoolMember
+ReadStreamPoolMemberEntry
+ReadStreamPoolMemberKey
 ReadStreamSource
 ReassignOwnedStmt
 RecheckForeignScan_function
@@ -2748,6 +2752,7 @@ SID_IDENTIFIER_AUTHORITY
 SID_NAME_USE
 SISeg
 SIZE_T
+SMgrBlock
 SMgrRelation
 SMgrRelationData
 SMgrSortArray
