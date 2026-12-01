@@ -15,6 +15,7 @@ OBJS = \
 	aio_init.o \
 	aio_io.o \
 	aio_target.o \
+	block_sequencer.o \
 	buffer_assembler.o \
 	method_io_uring.o \
 	method_sync.o \

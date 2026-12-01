@@ -307,6 +307,10 @@ BlockRefTableSerializedEntry
 BlockRefTableWriter
 BlockSampler
 BlockSamplerData
+BlockSequencer
+BlockSequencerGroup
+BlockSequencerCombineResult
+BlockSequencerStats
 BlockedProcData
 BlockedProcsData
 BlocksReadStreamData

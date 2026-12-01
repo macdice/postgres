@@ -15,6 +15,17 @@ CREATE FUNCTION reverse_name(name)
    RETURNS name
    AS :'regresslib'
    LANGUAGE C STRICT;
+-- AIO standalone ocmponents
+CREATE FUNCTION test_block_sequencer()
+   RETURNS VOID
+   AS :'regresslib'
+   LANGUAGE C STRICT;
+SELECT test_block_sequencer();
+ test_block_sequencer 
+----------------------
+ 
+(1 row)
+
 --
 -- BTREE
 --
