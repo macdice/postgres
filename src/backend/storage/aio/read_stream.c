@@ -1125,11 +1125,54 @@ read_stream_switch_smgr_relation(ReadStream *stream,
 								 char smgr_persistence,
 								 ForkNumber forknum)
 {
+	/*
+	 * An 'ungot' block number belongs to the current source, and would be
+	 * misattributed to the new one.  See read_stream_can_switch_relation().
+	 */
+	Assert(read_stream_can_switch_relation(stream));
+
 	stream->source.rel = NULL;
 	stream->source.smgr = smgr;
 	stream->source.persistence = smgr_persistence;
 	stream->source.forknum = forknum;
 	read_stream_source_changed(stream);
+}
+
+/*
+ * Is it safe to call read_stream_switch_smgr_relation() right now?  It isn't
+ * if a block number has been obtained from the callback but buffered for
+ * later because of a resource limit, since it belongs to the current source.
+ * (It is always safe from inside the callback.)
+ */
+bool
+read_stream_can_switch_relation(ReadStream *stream)
+{
+	return stream->buffered_blocknum == InvalidBlockNumber;
+}
+
+/*
+ * Has the callback returned this block, but no read has been started for it
+ * yet?  That is, is it in the pending read or buffered?
+ */
+bool
+read_stream_has_unstarted_block(ReadStream *stream,
+								SMgrRelation smgr,
+								ForkNumber forknum,
+								BlockNumber blocknum)
+{
+	if (stream->buffered_blocknum == blocknum &&
+		stream->source.smgr == smgr &&
+		stream->source.forknum == forknum)
+		return true;
+
+	if (stream->pending_read_nblocks > 0 &&
+		stream->pending_read_source.smgr == smgr &&
+		stream->pending_read_source.forknum == forknum &&
+		blocknum >= stream->pending_read_blocknum &&
+		blocknum < stream->pending_read_blocknum + stream->pending_read_nblocks)
+		return true;
+
+	return false;
 }
 
 /*
@@ -1183,6 +1226,16 @@ read_stream_next_buffer(ReadStream *stream, void **per_buffer_data)
 		if (likely(next_blocknum != InvalidBlockNumber))
 		{
 			int			flags = stream->read_buffers_flags;
+
+			/*
+			 * The callback may have switched relation/fork with
+			 * read_stream_switch_smgr_relation(), in which case the block it
+			 * just returned belongs to the new source.  Clearing fast_path
+			 * there is too late for this call, so refresh ios[0] before
+			 * using it.
+			 */
+			if (unlikely(stream->ios[0].source_id != stream->source.id))
+				read_stream_initialize_io(stream, 0, &stream->source);
 
 			if (stream->advice_enabled)
 				flags |= READ_BUFFERS_ISSUE_ADVICE;
@@ -1530,6 +1583,8 @@ read_stream_pause(ReadStream *stream)
 void
 read_stream_resume(ReadStream *stream)
 {
+	Assert(stream->resume_readahead_distance != 0);
+	Assert(stream->resume_combine_distance != 0);
 	stream->readahead_distance = stream->resume_readahead_distance;
 	stream->combine_distance = stream->resume_combine_distance;
 }

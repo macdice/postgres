@@ -121,6 +121,11 @@ extern void read_stream_switch_smgr_relation(ReadStream *stream,
 											 char smgr_persistence,
 											 ForkNumber forknum);
 extern void read_stream_bind_io_limiter(ReadStream *stream, IOLimiter *io_limiter);
+extern bool read_stream_can_switch_relation(ReadStream *stream);
+extern bool read_stream_has_unstarted_block(ReadStream *stream,
+											SMgrRelation smgr,
+											ForkNumber forknum,
+											BlockNumber blocknum);
 extern BlockNumber read_stream_pause(ReadStream *stream);
 extern void read_stream_resume(ReadStream *stream);
 extern void read_stream_clear_strategy(ReadStream *stream);
