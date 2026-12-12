@@ -895,6 +895,9 @@ jobs:
       PG_TEST_USE_UNIX_SOCKETS: 1
       TAR: "c:/windows/system32/tar.exe"
 
+      # TEMP: test IPC::Run's native overlapped pipes (IPC::Run::Win32Overlapped)
+      IPCRUN_WIN32_OVERLAPPED: 1
+
       MESON_FEATURES: >-
         -Dauto_features=disabled
         -Dcpp_args=/std:c++20
@@ -1020,10 +1023,14 @@ jobs:
           if (!$?) { throw 'cmdfail' }
           Push-Location "$env:RUNNER_TEMP\IPC-Run"
           git log -1 --format='IPC::Run from %H %s'
-          "o conf recommends_policy 0`no conf commit`nnotest install ." | cpan
+          # Win32::API is needed by IPC::Run's overlapped pipes.
+          "o conf recommends_policy 0`no conf commit`nnotest install Win32::API`nnotest install ." | cpan
           if (!$?) { throw 'cmdfail' }
           Pop-Location
           perl -mIPC::Run -e 1
+          if (!$?) { throw 'cmdfail' }
+          # (single quotes: PowerShell would expand $IPC::... inside double quotes)
+          perl -MIPC::Run -MIPC::Run::Win32Overlapped -e 'IPC::Run::Win32Overlapped::enabled() or die qq{overlapped pipes not enabled\n}; print qq{IPC::Run $IPC::Run::VERSION, overlapped pipes enabled\n}'
           if (!$?) { throw 'cmdfail' }
           echo ::endgroup::
 
@@ -1105,6 +1112,9 @@ jobs:
 
       MSYS: winjitdebug
 
+      # TEMP: test IPC::Run's native overlapped pipes (IPC::Run::Win32Overlapped)
+      IPCRUN_WIN32_OVERLAPPED: 1
+
       # Keep -Dnls explicitly disabled, as the number of files it creates
       # causes a noticeable slowdown.
       MESON_FEATURES: >-
@@ -1170,8 +1180,10 @@ jobs:
           echo ::group::cpan_ipc_run
           git clone --depth 1 --branch "$IPC_RUN_BRANCH" "$IPC_RUN_REPO" /tmp/IPC-Run
           git -C /tmp/IPC-Run log -1 --format='IPC::Run from %H %s'
-          (cd /tmp/IPC-Run && (echo; echo o conf recommends_policy 0; echo notest install .) | cpan)
+          # Win32::API is needed by IPC::Run's overlapped pipes.
+          (cd /tmp/IPC-Run && (echo; echo o conf recommends_policy 0; echo notest install Win32::API; echo notest install .) | cpan)
           perl -mIPC::Run -e 1
+          perl -MIPC::Run -MIPC::Run::Win32Overlapped -e 'IPC::Run::Win32Overlapped::enabled() or die qq{overlapped pipes not enabled\n}; print qq{IPC::Run $IPC::Run::VERSION, overlapped pipes enabled\n}'
           echo ::endgroup::
 
       - *windows_setup_socket_dir_step
