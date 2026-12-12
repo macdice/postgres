@@ -39,7 +39,7 @@ assemble_read_stream_buffer(BufferAssembler *assembler, ReadStream *stream)
 		{
 			if (buffer_assembler_is_empty(assembler))
 				return InvalidBuffer;
-			elog(ERROR, "unexpectedly ran out of sequenced buffers");
+			elog(ERROR, "assemble_read_stream_buffer(): unexpectedly ran out of buffers");
 		}
 		buffer_assembler_put(assembler, buffer);
 	}

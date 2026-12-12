@@ -31,7 +31,7 @@ static_assert((BUFASM_OP_INOUT & BUFASM_OP_IN_MASK) != 0 &&
 			  (BUFASM_OP_OUT & BUFASM_OP_IN_MASK) == 0,
 			  "BUFASM_OP_IN_MASK defined incorrectly");
 
-#ifdef BUFASM_DEBUG
+#ifndef BUFASM_DEBUG
 #define DEBUG_LOG(...) elog(LOG, __VA_ARGS__)
 #else
 #define DEBUG_LOG(...)
@@ -140,7 +140,9 @@ buffer_assembler_end(BufferAssembler *ba)
 bool
 buffer_assembler_put(BufferAssembler *ba, Buffer buffer)
 {
+	/* We don't expect a buffer if we're out of instructions... */
 	Assert(!buffer_assembler_queue_is_empty(&ba->instructions));
+
 	Assert(buffer_assembler_buffer_is_pinned(ba, buffer));
 
 	if (ba->buffer != InvalidBuffer)
@@ -152,9 +154,11 @@ buffer_assembler_put(BufferAssembler *ba, Buffer buffer)
 }
 
 /*
- * Get a pinned buffer in adjusted order.  If the result is InvalidBuffer,
- * another buffer is required to make progress and buffer_assembler_put()
- * should be called to provide it.
+ * Try to get a pinned buffer, reordered following the instructions.  If the
+ * result is InvalidBuffer, another buffer is required to make progress and
+ * buffer_assembler_put() should be called to provide it.
+ *
+ * See assemble_read_stream_buffer() for a more convenient interface.
  */
 Buffer
 buffer_assembler_get(BufferAssembler *ba)
