@@ -846,11 +846,42 @@ jobs:
       - *ccache_decide_save_step
       - *ccache_save_step
 
+      # TEMP: run the tests on a RAM disk.  macOS flushes files to disk when
+      # they are closed, which makes the tests' many short-lived files slow.
+      # The volume is mounted at build/testrun itself (not symlinked) so the
+      # log upload below finds the logs as usual.  It has to be APFS, because
+      # PG_TEST_PG_UPGRADE_MODE and PG_TEST_PG_COMBINEBACKUP_MODE use --clone.
+      # The runner has 7 GB of RAM; pages are only used as data is written.
+      # If anything fails, fall back to the normal disk.
+      - name: RAM disk for test data
+        run: |
+          size_mb=3072
+          mkdir -p build/testrun
+          if dev=$(hdiutil attach -nobrowse -nomount "ram://$((size_mb * 2048))" | awk '{print $1}') &&
+             [ -n "$dev" ] &&
+             diskutil erasevolume APFS pgci-ram "$dev" &&
+             vol=$(diskutil info /Volumes/pgci-ram | awk -F': *' '/Device Node:/ {print $2}') &&
+             [ -n "$vol" ] &&
+             diskutil unmount /Volumes/pgci-ram &&
+             sudo diskutil mount -mountPoint "$PWD/build/testrun" "$vol" &&
+             sudo chown "$(id -u):$(id -g)" build/testrun
+          then
+            echo "RAM disk $vol ($dev, ${size_mb} MB, APFS) mounted at build/testrun"
+          else
+            echo "::warning::could not set up a RAM disk; testing on the normal disk"
+          fi
+          mount | grep -E 'testrun|pgci' || true
+          df -h build/testrun
+
       - name: Test world
         env:
           # default is 256, pretty low
           ADDITIONAL_SETUP: ulimit -n 1024
         run: *meson_test_world_cmd
+
+      - name: RAM disk usage
+        if: always() && !cancelled()
+        run: df -h build/testrun
 
       - name: Core backtraces
         if: failure() && !cancelled()
