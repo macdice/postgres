@@ -1030,6 +1030,19 @@ do_start(void)
 							   "Examine the log output.\n"),
 							 progname);
 #ifdef WIN32
+
+				/*
+				 * We waited on CMD.EXE, not the server.  Its exit code shows
+				 * whether it failed before starting the server, which then
+				 * leaves nothing in the log.
+				 */
+				{
+					DWORD		exitcode;
+
+					if (GetExitCodeProcess(postmasterProcess, &exitcode))
+						write_stderr(_("%s: server's command shell exited with code %lu (0x%08lX)\n"),
+									 progname, exitcode, exitcode);
+				}
 				print_shell_output();
 #endif
 				exit(1);
