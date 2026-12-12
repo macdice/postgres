@@ -115,6 +115,12 @@ static HANDLE shutdownHandles[2];
 
 #define shutdownEvent	  shutdownHandles[0]
 #define postmasterProcess shutdownHandles[1]
+
+/*
+ * With a log file, CMD.EXE's own stdout and stderr go to this temporary file,
+ * so that we can show its error messages if it fails to start the server.
+ */
+static HANDLE shellOutput = INVALID_HANDLE_VALUE;
 #endif
 
 
@@ -145,8 +151,10 @@ static void pgwin32_SetServiceStatus(DWORD);
 static void WINAPI pgwin32_ServiceHandler(DWORD);
 static void WINAPI pgwin32_ServiceMain(DWORD, LPTSTR *);
 static void pgwin32_doRunAsService(void);
-static int	CreateRestrictedProcess(char *cmd, PROCESS_INFORMATION *processInfo, bool as_service);
+static int	CreateRestrictedProcess(char *cmd, PROCESS_INFORMATION *processInfo, bool as_service,
+									bool detach_stdio);
 static PTOKEN_PRIVILEGES GetPrivilegesToDelete(HANDLE hToken);
+static void print_shell_output(void);
 #endif
 
 static pid_t get_pgpid(bool is_status_request);
@@ -567,7 +575,13 @@ start_postmaster(void)
 		cmd = psprintf("\"%s\" /C \"\"%s\" %s%s < \"%s\" 2>&1\"",
 					   comspec, exec_path, pgdata_opt, post_opts, DEVNULL);
 
-	if (!CreateRestrictedProcess(cmd, &pi, false))
+	/*
+	 * With a log file, the server's output doesn't go to our stdout or
+	 * stderr, so don't let CMD.EXE or the server hold on to them: someone
+	 * reading our output through a pipe should see EOF when we exit, as on
+	 * Unix, not when the server stops.
+	 */
+	if (!CreateRestrictedProcess(cmd, &pi, false, log_file != NULL))
 	{
 		write_stderr(_("%s: could not start server: error code %lu\n"),
 					 progname, GetLastError());
@@ -1015,6 +1029,9 @@ do_start(void)
 				write_stderr(_("%s: could not start server\n"
 							   "Examine the log output.\n"),
 							 progname);
+#ifdef WIN32
+				print_shell_output();
+#endif
 				exit(1);
 				break;
 		}
@@ -1656,7 +1673,7 @@ pgwin32_ServiceMain(DWORD argc, LPTSTR *argv)
 
 	/* Start the postmaster */
 	pgwin32_SetServiceStatus(SERVICE_START_PENDING);
-	if (!CreateRestrictedProcess(pgwin32_CommandLine(false), &pi, true))
+	if (!CreateRestrictedProcess(pgwin32_CommandLine(false), &pi, true, false))
 	{
 		pgwin32_SetServiceStatus(SERVICE_STOPPED);
 		return;
@@ -1763,8 +1780,153 @@ InheritStdHandles(STARTUPINFO *si)
 }
 
 /*
+ * Set up STARTUPINFOEX for a child that must not hold on to any of this
+ * process's handles.  Its stdin is NUL, its stdout and stderr go to a
+ * temporary file (shellOutput), and the handle list attribute stops it from
+ * inheriting any other handle.  (Otherwise it would inherit every inheritable
+ * handle we have, whatever its STARTUPINFO says.)
+ *
+ * Its stdout and stderr aren't NUL too because CMD.EXE turned out to fail
+ * intermittently, with exit code 1, when they were.
+ *
+ * inherit[] receives the two handles.  The attribute list doesn't copy it but
+ * points to it, so it must stay valid until the caller has created the process
+ * and deleted *attrs with DeleteProcThreadAttributeList(); the caller must
+ * then pg_free(*attrs) and close inherit[0].  inherit[1] is shellOutput,
+ * which stays open.
+ *
+ * Returns false, after printing a warning, if any step fails.
+ */
+static bool
+DetachStdHandles(STARTUPINFOEX *si, HANDLE inherit[2], LPPROC_THREAD_ATTRIBUTE_LIST *attrs)
+{
+	SECURITY_ATTRIBUTES sa;
+	SIZE_T		size = 0;
+	char		tmpdir[MAX_PATH];
+	char		tmppath[MAX_PATH];
+
+	ZeroMemory(&sa, sizeof(sa));
+	sa.nLength = sizeof(sa);
+	sa.bInheritHandle = TRUE;
+
+	inherit[0] = inherit[1] = INVALID_HANDLE_VALUE;
+	*attrs = NULL;
+
+	inherit[0] = CreateFile("NUL", GENERIC_READ | GENERIC_WRITE,
+							FILE_SHARE_READ | FILE_SHARE_WRITE, &sa,
+							OPEN_EXISTING, 0, NULL);
+	if (inherit[0] == INVALID_HANDLE_VALUE)
+	{
+		write_stderr(_("%s: warning: could not open \"%s\": error code %lu\n"),
+					 progname, "NUL", GetLastError());
+		goto fail;
+	}
+
+	/*
+	 * GetTempFileName() creates the file; reopen it to be deleted when the
+	 * last handle to it, which will be CMD.EXE's, is closed.
+	 */
+	if (GetTempPath(sizeof(tmpdir), tmpdir) == 0 ||
+		GetTempFileName(tmpdir, "pgc", 0, tmppath) == 0)
+	{
+		write_stderr(_("%s: warning: could not create temporary file: error code %lu\n"),
+					 progname, GetLastError());
+		goto fail;
+	}
+	inherit[1] = CreateFile(tmppath, GENERIC_READ | GENERIC_WRITE,
+							FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+							&sa, OPEN_EXISTING,
+							FILE_ATTRIBUTE_TEMPORARY | FILE_FLAG_DELETE_ON_CLOSE,
+							NULL);
+	if (inherit[1] == INVALID_HANDLE_VALUE)
+	{
+		write_stderr(_("%s: warning: could not open temporary file \"%s\": error code %lu\n"),
+					 progname, tmppath, GetLastError());
+		DeleteFile(tmppath);
+		goto fail;
+	}
+
+	/* The first call only reports the size needed, and "fails". */
+	InitializeProcThreadAttributeList(NULL, 1, 0, &size);
+	*attrs = (LPPROC_THREAD_ATTRIBUTE_LIST) pg_malloc(size);
+	if (!InitializeProcThreadAttributeList(*attrs, 1, 0, &size))
+	{
+		pg_free(*attrs);
+		*attrs = NULL;
+		write_stderr(_("%s: warning: could not set up process attributes: error code %lu\n"),
+					 progname, GetLastError());
+		goto fail;
+	}
+	if (!UpdateProcThreadAttribute(*attrs, 0, PROC_THREAD_ATTRIBUTE_HANDLE_LIST,
+								   inherit, 2 * sizeof(HANDLE), NULL, NULL))
+	{
+		write_stderr(_("%s: warning: could not set up process attributes: error code %lu\n"),
+					 progname, GetLastError());
+		goto fail;
+	}
+
+	si->StartupInfo.cb = sizeof(*si);
+	si->StartupInfo.dwFlags |= STARTF_USESTDHANDLES;
+	si->StartupInfo.hStdInput = inherit[0];
+	si->StartupInfo.hStdOutput = inherit[1];
+	si->StartupInfo.hStdError = inherit[1];
+	si->lpAttributeList = *attrs;
+	shellOutput = inherit[1];
+	return true;
+
+fail:
+	if (*attrs)
+	{
+		DeleteProcThreadAttributeList(*attrs);
+		pg_free(*attrs);
+		*attrs = NULL;
+	}
+	if (inherit[1] != INVALID_HANDLE_VALUE)
+		CloseHandle(inherit[1]);
+	if (inherit[0] != INVALID_HANDLE_VALUE)
+		CloseHandle(inherit[0]);
+	inherit[0] = inherit[1] = INVALID_HANDLE_VALUE;
+	return false;
+}
+
+/*
+ * Print whatever CMD.EXE wrote to its stdout and stderr, if we captured them.
+ * Called if the server failed to start: CMD.EXE's messages explain failures
+ * that happen before the server can write to its log.
+ */
+static void
+print_shell_output(void)
+{
+	char		buf[1024];
+	DWORD		n;
+	bool		header = false;
+
+	if (shellOutput == INVALID_HANDLE_VALUE)
+		return;
+
+	/* CMD.EXE shares the file position with us, but it has exited. */
+	if (SetFilePointer(shellOutput, 0, NULL, FILE_BEGIN) == INVALID_SET_FILE_POINTER)
+		return;
+	while (ReadFile(shellOutput, buf, sizeof(buf) - 1, &n, NULL) && n > 0)
+	{
+		if (!header)
+		{
+			write_stderr(_("%s: output from the command shell:\n"), progname);
+			header = true;
+		}
+		buf[n] = '\0';
+		write_stderr("%s", buf);
+	}
+}
+
+/*
  * Create a restricted token, a job object sandbox, and execute the specified
  * process with it.
+ *
+ * If detach_stdio is true, the process gets NUL as its stdin and a temporary
+ * file as its stdout and stderr, and inherits no other handles (see
+ * DetachStdHandles()).  Otherwise, or if that can't be set up, it inherits
+ * ours.
  *
  * Returns 0 on success, non-zero on failure, same as CreateProcess().
  *
@@ -1772,11 +1934,16 @@ InheritStdHandles(STARTUPINFO *si)
  * automatically destroyed when pg_ctl exits.
  */
 static int
-CreateRestrictedProcess(char *cmd, PROCESS_INFORMATION *processInfo, bool as_service)
+CreateRestrictedProcess(char *cmd, PROCESS_INFORMATION *processInfo, bool as_service,
+						bool detach_stdio)
 {
 	int			r;
 	BOOL		b;
-	STARTUPINFO si;
+	STARTUPINFOEX siex;
+	STARTUPINFO *si = &siex.StartupInfo;
+	DWORD		flags = CREATE_SUSPENDED;
+	HANDLE		inherit[2] = {INVALID_HANDLE_VALUE, INVALID_HANDLE_VALUE};
+	LPPROC_THREAD_ATTRIBUTE_LIST attrs = NULL;
 	HANDLE		origToken;
 	HANDLE		restrictedToken;
 	BOOL		inJob;
@@ -1784,16 +1951,8 @@ CreateRestrictedProcess(char *cmd, PROCESS_INFORMATION *processInfo, bool as_ser
 	SID_AND_ATTRIBUTES dropSids[2];
 	PTOKEN_PRIVILEGES delPrivs;
 
-	ZeroMemory(&si, sizeof(si));
-	si.cb = sizeof(si);
-
-	/*
-	 * Set stdin/stdout/stderr handles to be inherited in the child process.
-	 * That allows postmaster and the processes it starts to perform
-	 * additional checks to see if running in a service (otherwise they get
-	 * the default console handles - which point to "somewhere").
-	 */
-	InheritStdHandles(&si);
+	ZeroMemory(&siex, sizeof(siex));
+	si->cb = sizeof(*si);
 
 	/* Open the current token to use as a base for the restricted one */
 	if (!OpenProcessToken(GetCurrentProcess(), TOKEN_ALL_ACCESS, &origToken))
@@ -1848,7 +2007,31 @@ CreateRestrictedProcess(char *cmd, PROCESS_INFORMATION *processInfo, bool as_ser
 	}
 
 	AddUserToTokenDacl(restrictedToken);
-	r = CreateProcessAsUser(restrictedToken, NULL, cmd, NULL, NULL, TRUE, CREATE_SUSPENDED, NULL, NULL, &si, processInfo);
+
+	/*
+	 * Set stdin/stdout/stderr handles to be inherited in the child process.
+	 * That allows postmaster and the processes it starts to perform
+	 * additional checks to see if running in a service (otherwise they get
+	 * the default console handles - which point to "somewhere").  When
+	 * detaching, the NUL and temporary file handles serve that purpose
+	 * instead.  (This is done last, so that the error returns above don't
+	 * have to release them.)
+	 */
+	if (detach_stdio && DetachStdHandles(&siex, inherit, &attrs))
+		flags |= EXTENDED_STARTUPINFO_PRESENT;
+	else
+		InheritStdHandles(si);
+
+	r = CreateProcessAsUser(restrictedToken, NULL, cmd, NULL, NULL, TRUE, flags, NULL, NULL, si, processInfo);
+
+	/* The child has its own copies of the handles now. */
+	if (attrs)
+	{
+		DeleteProcThreadAttributeList(attrs);
+		pg_free(attrs);
+	}
+	if (inherit[0] != INVALID_HANDLE_VALUE)
+		CloseHandle(inherit[0]);
 
 	if (IsProcessInJob(processInfo->hProcess, NULL, &inJob))
 	{

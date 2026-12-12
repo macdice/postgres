@@ -64,6 +64,26 @@ command_ok([ 'pg_ctl', 'stop', '--pgdata' => "$tempdir/data" ],
 command_fails([ 'pg_ctl', 'stop', '--pgdata' => "$tempdir/data" ],
 	'second pg_ctl stop fails');
 
+# With a log file, the server must not hold on to pg_ctl's stdout and stderr,
+# so that a caller reading them through pipes sees EOF when pg_ctl exits.
+# (On Windows, IPC::Run::run() collects scalar output through temporary files
+# rather than pipes, so use start() and finish().)
+{
+	my ($stdout, $stderr) = ('', '');
+	my $h = IPC::Run::start(
+		[@$ctlcmd],
+		'>' => \$stdout,
+		'2>' => \$stderr,
+		IPC::Run::timeout($PostgreSQL::Test::Utils::timeout_default));
+	my $finished = eval { $h->finish; 1 };
+	ok($finished, 'pg_ctl start --log: output pipes reach EOF when pg_ctl exits')
+	  or diag("$@");
+	$h->kill_kill unless $finished;
+	like($stdout, qr/server started/, 'pg_ctl start --log through pipes: output');
+	command_ok([ 'pg_ctl', 'stop', '--pgdata' => "$tempdir/data" ],
+		'pg_ctl stop after start through pipes');
+}
+
 # Log file for default permission test.  The permissions won't be checked on
 # Windows but we still want to do the restart test.
 my $logFileName = "$tempdir/data/perm-test-600.log";
