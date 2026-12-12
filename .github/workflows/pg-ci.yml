@@ -43,6 +43,11 @@ env:
   CCACHE_MAXSIZE: "250M"
   CCACHE_DIR: ${{ github.workspace }}/ccache_dir
 
+  # TEMP: the Windows jobs install IPC::Run from this repository and branch
+  # instead of the pinned NJM/IPC-Run-20250809.0 from CPAN.
+  IPC_RUN_REPO: https://github.com/macdice/IPC-Run.git
+  IPC_RUN_BRANCH: win32-overlapped-20250809
+
   # Check target for the autoconf builds. Can be set to e.g. check to only
   # test the main regression tests.
   CHECK: check-world PROVE_FLAGS=--timer
@@ -1009,9 +1014,15 @@ jobs:
           #   handling). See upstream pg-vm-images commit ff5238afa3 and
           #   the thread at
           #   https://postgr.es/m/CAN55FZ06xanSbJdHe-CurjX_qNuBWZDEvS1kAk36L38YCtZXnw%40mail.gmail.com
+          # TEMP: install IPC::Run from IPC_RUN_REPO / IPC_RUN_BRANCH.
           echo ::group::cpan_ipc_run
-          "o conf recommends_policy 0`no conf commit`nnotest install NJM/IPC-Run-20250809.0.tar.gz" | cpan
+          git clone --depth 1 --branch "$env:IPC_RUN_BRANCH" "$env:IPC_RUN_REPO" "$env:RUNNER_TEMP\IPC-Run"
           if (!$?) { throw 'cmdfail' }
+          Push-Location "$env:RUNNER_TEMP\IPC-Run"
+          git log -1 --format='IPC::Run from %H %s'
+          "o conf recommends_policy 0`no conf commit`nnotest install ." | cpan
+          if (!$?) { throw 'cmdfail' }
+          Pop-Location
           perl -mIPC::Run -e 1
           if (!$?) { throw 'cmdfail' }
           echo ::endgroup::
@@ -1153,11 +1164,13 @@ jobs:
 
       - name: Install additional dependencies
         run: |
-          # Pin IPC::Run to NJM/IPC-Run-20250809.0; TODDR/IPC-Run-20260322.0
-          # broke postgres tap tests on Windows (pipe stdio handling).
-          # See pg-vm-images commit ff5238afa3.
+          # TEMP: install IPC::Run from IPC_RUN_REPO / IPC_RUN_BRANCH.
+          # (Normally pinned to NJM/IPC-Run-20250809.0; TODDR/IPC-Run-20260322.0
+          # broke postgres tap tests on Windows.  See pg-vm-images ff5238afa3.)
           echo ::group::cpan_ipc_run
-          (echo; echo o conf recommends_policy 0; echo notest install NJM/IPC-Run-20250809.0.tar.gz) | cpan
+          git clone --depth 1 --branch "$IPC_RUN_BRANCH" "$IPC_RUN_REPO" /tmp/IPC-Run
+          git -C /tmp/IPC-Run log -1 --format='IPC::Run from %H %s'
+          (cd /tmp/IPC-Run && (echo; echo o conf recommends_policy 0; echo notest install .) | cpan)
           perl -mIPC::Run -e 1
           echo ::endgroup::
 
