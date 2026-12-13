@@ -762,10 +762,17 @@ jobs:
       - *nix_sysinfo_step
       - *checkout_step
 
+      # Core files are written to a subdirectory named after the program,
+      # and only the subdirectories for our own programs exist (they're
+      # created after the build), so the kernel fails to open the core file
+      # for anything else and skips the dump.  Otherwise shells and cp run
+      # from archive_command and restore_command, which die from the SIGQUIT
+      # the postmaster sends its children's process groups at immediate
+      # shutdown, write cores too, and on macOS every core is several GB.
       - name: Setup core files
         run: |
           mkdir -p $HOME/cores
-          sudo sysctl kern.corefile="$HOME/cores/core.%P"
+          sudo sysctl kern.corefile="$HOME/cores/%N/core.%P"
 
       - name: "Macports: Compute cache key"
         id: mp-key
@@ -842,6 +849,21 @@ jobs:
 
       - name: Build
         run: *ninja_build_cmd
+
+      # %N in kern.corefile is the process name truncated to MAXCOMLEN (16)
+      # characters, so the directory names are truncated the same way.
+      - name: Allow core files for our programs
+        run: |
+          meson introspect --targets build |
+            python3 -c '
+          import json, os, sys
+          for t in json.load(sys.stdin):
+              if t["type"] == "executable":
+                  for f in t["filename"]:
+                      print(os.path.basename(f)[:16])' |
+            sort -u |
+            while read -r name; do mkdir -p "$HOME/cores/$name"; done
+          ls $HOME/cores | tr '\n' ' '; echo
 
       - *ccache_decide_save_step
       - *ccache_save_step
