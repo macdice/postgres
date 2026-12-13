@@ -134,6 +134,13 @@ my @port_reservation_files;
 my $port_lower_bound = 10200;
 my $port_upper_bound = 32767;
 
+# On macOS, "cp -c" clones files with clonefile(2) where the file system
+# supports it (APFS), and silently falls back to copying the data otherwise,
+# for example across file systems.  Cloning makes copying the initdb template
+# and archiving and restoring WAL segments much cheaper.
+my @cp_clone_flag = $^O eq 'darwin' ? ('-c') : ();
+my $cp_clone_opt = $^O eq 'darwin' ? '-c ' : '';
+
 INIT
 {
 
@@ -689,7 +696,7 @@ sub init
 		}
 		else
 		{
-			@copycmd = qw(cp -RPp);
+			@copycmd = ('cp', @cp_clone_flag, '-RPp');
 			$expected_exitcode = 0;
 		}
 
@@ -1495,7 +1502,13 @@ sub enable_restoring
 	my $copy_command =
 	  $PostgreSQL::Test::Utils::windows_os
 	  ? qq{copy "$path\\\\%f" "%p"}
-	  : qq{cp "$path/%f" "%p"};
+	  : qq{cp $cp_clone_opt"$path/%f" "%p"};
+
+	# "cp -c" copies the source file's mode, like -p.  Apply the umask as
+	# plain cp would, so that restored files get the mode the server or
+	# pg_rewind would give them whatever the archived files' mode is.  With
+	# no u, g or o, chmod applies the umask to =rw.
+	$copy_command .= qq{ && chmod =rw "%p"} if $cp_clone_opt;
 
 	$self->append_conf(
 		$self->_recovery_file, qq(
@@ -1565,7 +1578,7 @@ sub enable_archiving
 	my $copy_command =
 	  $PostgreSQL::Test::Utils::windows_os
 	  ? qq{copy "%p" "$path\\\\%f"}
-	  : qq{cp "%p" "$path/%f"};
+	  : qq{cp $cp_clone_opt"%p" "$path/%f"};
 
 	# Enable archive_mode and archive_command on node
 	$self->append_conf(
