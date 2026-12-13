@@ -358,6 +358,50 @@ jobs:
             127.0.0.3 pg-loadbalancetest
           EOF
 
+      # TEMP: Build and test on XFS instead of the host's file system
+      # (probably ext4), so that GNU cp can clone files with reflinks: the
+      # initdb template copies, and archive_command and restore_command.  The
+      # file system lives in a sparse image file in RUNNER_TEMP on a loop
+      # device; direct I/O avoids caching everything twice, and discard
+      # gives the space of deleted files back to the image file.  The
+      # workspace, including ccache's directory, is copied into it and the
+      # new file system is mounted over the workspace.
+      - &linux_xfs_workspace_step
+        name: TEMP put the workspace on XFS
+        run: |
+          set -x
+          command -v mkfs.xfs ||
+            { apt-get update -qq && apt-get install -y -qq xfsprogs > /dev/null; }
+          cp --version | head -1
+          findmnt -T . -o TARGET,SOURCE,FSTYPE,OPTIONS || true
+          df -h . "$RUNNER_TEMP"
+
+          img="$RUNNER_TEMP/xfs.img"
+          truncate -s 20G "$img"
+          dev=$(losetup -f)
+          # The container's /dev may not have the node for a new loop device.
+          [ -e "$dev" ] || mknod "$dev" b 7 "${dev#/dev/loop}"
+          losetup --direct-io=on "$dev" "$img"
+          mkfs.xfs -q -m reflink=1 "$dev"
+
+          mnt=$(mktemp -d)
+          mount -o discard "$dev" "$mnt"
+          cp -a . "$mnt"/
+          chown --reference=. "$mnt"
+          chmod --reference=. "$mnt"
+          umount "$mnt"
+          mount -o discard "$dev" "$PWD"
+
+          findmnt -T "$PWD" -o TARGET,SOURCE,FSTYPE,OPTIONS
+          xfs_info "$PWD" | grep -o 'reflink=[01]'
+          # Check that cloning really works there.
+          cd "$PWD"
+          head -c 1M /dev/urandom > reflink-test-a
+          cp --reflink=always reflink-test-a reflink-test-b
+          rm reflink-test-a reflink-test-b
+          ls -la | head -20
+          df -h .
+
       # By using a shell that includes su, the run commands themselves get
       # simpler. As there are quite a few commands that need to use su...
       - name: Configure
@@ -520,6 +564,7 @@ jobs:
       - *ccache_restore_default_step
       - *ccache_restore_branch_step
       - *linux_prepare_workspace_step
+      - *linux_xfs_workspace_step
 
       - name: Configure
         shell: *su_postgres_shell
@@ -595,6 +640,7 @@ jobs:
       - *ccache_restore_default_step
       - *ccache_restore_branch_step
       - *linux_prepare_workspace_step
+      - *linux_xfs_workspace_step
 
       - name: Configure
         shell: *su_postgres_shell
@@ -687,6 +733,7 @@ jobs:
       - *ccache_restore_default_step
       - *ccache_restore_branch_step
       - *linux_prepare_workspace_step
+      - *linux_xfs_workspace_step
 
       - name: Configure
         shell: *su_postgres_shell
