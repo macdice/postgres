@@ -1509,6 +1509,7 @@ test_translation(PG_FUNCTION_ARGS)
 	ereport(NOTICE,
 			errmsg("translated PRIXPTR = %" PRIXPTR, (uintptr_t) 9999));
 
+	Assert(false);
 	PG_RETURN_VOID();
 }
 
