@@ -12296,6 +12296,41 @@ dynamic_library_path = '/usr/local/lib/postgresql:$libdir'
       </listitem>
      </varlistentry>
 
+     <varlistentry id="guc-hangup-child-process-groups" xreflabel="hangup_child_process_groups">
+      <term><varname>hangup_child_process_groups</varname> (<type>boolean</type>)
+      <indexterm>
+       <primary><varname>hangup_child_process_groups</varname> configuration parameter</primary>
+      </indexterm>
+      </term>
+      <listitem>
+       <para>
+        Each server process runs in its own process group, which also
+        contains any commands it starts, such as
+        <xref linkend="guc-archive-command"/>,
+        <xref linkend="guc-restore-command"/> or
+        <command>COPY ... PROGRAM</command>.  When server processes are
+        terminated after another process crashes, or by an immediate
+        shutdown, the postmaster sends <literal>SIGQUIT</literal> to each of
+        these process groups by default.  The default action for
+        <literal>SIGQUIT</literal> is to terminate with a core dump, so the
+        commands may leave unwanted core files.  When this parameter is on,
+        <literal>SIGHUP</literal> is sent to the rest of each process group
+        instead, and each server process also sends
+        <literal>SIGHUP</literal> to its own process group as it exits.  This
+        mirrors what happens to commands run from a terminal session that is
+        hung up.  Commands that ignore or handle <literal>SIGHUP</literal>
+        without exiting (for example, commands run with
+        <command>nohup</command>) may continue to run after the server
+        process has exited.  The default is <literal>off</literal>.
+       </para>
+
+       <para>
+        This parameter can only be set in the <filename>postgresql.conf</filename>
+        file or on the server command line.
+       </para>
+      </listitem>
+     </varlistentry>
+
      <varlistentry id="guc-data-sync-retry" xreflabel="data_sync_retry">
       <term><varname>data_sync_retry</varname> (<type>boolean</type>)
       <indexterm>

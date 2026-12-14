@@ -910,6 +910,9 @@
 
 #exit_on_error = off                    # terminate session on any error?
 #restart_after_crash = on               # reinitialize after backend crash?
+#hangup_child_process_groups = off      # send SIGHUP instead of SIGQUIT to
+                                        # processes started by server processes
+                                        # when those are terminated abnormally
 #data_sync_retry = off                  # retry or panic on failure to fsync
                                         # data?
                                         # (change requires restart)

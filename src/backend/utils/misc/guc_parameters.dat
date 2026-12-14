@@ -1225,6 +1225,12 @@
   boot_val => 'false',
 },
 
+{ name => 'hangup_child_process_groups', type => 'bool', context => 'PGC_SIGHUP', group => 'ERROR_HANDLING_OPTIONS',
+  short_desc => 'Sends SIGHUP instead of SIGQUIT to processes started by server processes when the server processes are terminated abnormally.',
+  variable => 'hangup_child_process_groups',
+  boot_val => 'false',
+},
+
 { name => 'hash_mem_multiplier', type => 'real', context => 'PGC_USERSET', group => 'RESOURCES_MEM',
   short_desc => 'Multiple of "work_mem" to use for hash tables.',
   flags => 'GUC_EXPLAIN',

@@ -247,6 +247,7 @@ bool		enable_bonjour = false;
 char	   *bonjour_name;
 bool		restart_after_crash = true;
 bool		remove_temp_files_after_crash = true;
+bool		hangup_child_process_groups = false;
 
 /*
  * When terminating child processes after fatal errors, like a crash of a
@@ -3496,11 +3497,11 @@ pm_signame(int signal)
 /*
  * Send a signal to a postmaster child process
  *
- * On systems that have setsid(), each child process sets itself up as a
- * process group leader.  For signals that are generally interpreted in the
- * appropriate fashion, we signal the entire process group not just the
- * direct child process.  This allows us to, for example, SIGQUIT a blocked
- * archive_recovery script, or SIGINT a script being run by a backend via
+ * On POSIX systems, each child process sets itself up as a process group
+ * leader.  For signals that are generally interpreted in the appropriate
+ * fashion, we signal the entire process group not just the direct child
+ * process.  This allows us to, for example, SIGQUIT a blocked archive_recovery
+ * script (or SIGHUP, see below), or SIGINT a script being run by a backend via
  * system().
  *
  * There is a race condition for recently-forked children: they might not
@@ -3508,11 +3509,22 @@ pm_signame(int signal)
  * the group.  We assume such a child will handle the signal before trying
  * to spawn any grandchild processes.  We also assume that signaling the
  * child twice will not cause any problems.
+ *
+ * If hangup_child_process_groups is enabled, we send SIGHUP rather than
+ * SIGQUIT to the process group, since SIGQUIT's default action is to dump
+ * core, which is unhelpful for shell commands and the like.  The child
+ * itself still gets SIGQUIT directly, and then SIGHUP as well because it is
+ * a member of the group; that merely requests a configuration reload, so it
+ * is harmless.  We still signal the group from here, rather than relying
+ * only on the child to hang up its group as it exits (see
+ * HangUpProcessGroup()), because a child that is waiting in system()
+ * ignores SIGQUIT until the command finishes.
  */
 static void
 signal_child(PMChild *pmchild, int signal)
 {
 	pid_t		pid = pmchild->pid;
+	int			group_signal = signal;
 
 	ereport(DEBUG3,
 			(errmsg_internal("sending signal %d/%s to %s process with pid %d",
@@ -3525,13 +3537,23 @@ signal_child(PMChild *pmchild, int signal)
 #ifdef HAVE_SETSID
 	switch (signal)
 	{
+		case SIGQUIT:
+
+			/*
+			 * If the option is enabled, send SIGHUP to the process group. The
+			 * child process will receive both.  It is harmless if it
+			 * processes SIGHUP before SIGQUIT.
+			 */
+			if (hangup_child_process_groups)
+				group_signal = SIGHUP;
+			pg_fallthrough;
 		case SIGINT:
 		case SIGTERM:
-		case SIGQUIT:
 		case SIGKILL:
 		case SIGABRT:
-			if (kill(-pid, signal) < 0)
-				elog(DEBUG3, "kill(%ld,%d) failed: %m", (long) (-pid), signal);
+			if (kill(-pid, group_signal) < 0)
+				elog(DEBUG3, "kill(%ld,%d) failed: %m", (long) (-pid),
+					 group_signal);
 			break;
 		default:
 			break;

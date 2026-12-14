@@ -14,10 +14,12 @@
 
 #include "postgres.h"
 
+#include <signal.h>
 #include <unistd.h>
 
 #include "miscadmin.h"
 #include "postmaster/interrupt.h"
+#include "postmaster/postmaster.h"
 #include "storage/ipc.h"
 #include "storage/latch.h"
 #include "storage/procsignal.h"
@@ -86,7 +88,53 @@ SignalHandlerForCrashExit(SIGNAL_ARGS)
 	 * should ensure the postmaster sees this as a crash, too, but no harm in
 	 * being doubly sure.)
 	 */
+	HangUpProcessGroup();
 	_exit(2);
+}
+
+/*
+ * Send SIGHUP to our own process group, if hangup_child_process_groups is
+ * enabled.  Intended to be called just before exiting abnormally.
+ *
+ * Postmaster children call setsid() at startup, so any processes we have
+ * started (archive_command, restore_command, COPY ... PROGRAM and so on)
+ * are in our process group, unless they have moved themselves out of it.
+ * We have no controlling terminal, so the kernel won't hang them up when we
+ * exit; this does what a terminal hangup would.  Doing it before we exit,
+ * while we still hold our ends of any pipes, means a child is terminated
+ * rather than seeing EOF and mistaking our death for a normal end of input.
+ * It also covers a SIGQUIT sent to us by something other than the
+ * postmaster, which would not have signaled our group.
+ *
+ * Must be async-signal-safe, since it's called from signal handlers.
+ */
+void
+HangUpProcessGroup(void)
+{
+#ifdef HAVE_SETSID
+	int			save_errno = errno;
+	sigset_t	mask;
+
+	if (!hangup_child_process_groups || !IsUnderPostmaster)
+		return;
+
+	/* Only if we really are a group leader, so we can't hit anyone else. */
+	if (getpgrp() != getpid())
+		return;
+
+	/*
+	 * We're a member of the group too; don't run our own SIGHUP handler
+	 * (though it'd be harmless if we did).  It is never unblocked, as the
+	 * callers immediately exit.
+	 */
+	sigemptyset(&mask);
+	sigaddset(&mask, SIGHUP);
+	sigprocmask(SIG_BLOCK, &mask, NULL);
+
+	(void) kill(0, SIGHUP);
+
+	errno = save_errno;
+#endif
 }
 
 /*

@@ -109,7 +109,7 @@ pg_signal_backend(int pid, int sig)
 	 * too unlikely to worry about.
 	 */
 
-	/* If we have setsid(), signal the backend's whole process group */
+	/* On POSIX systems, signal the backend's whole process group */
 #ifdef HAVE_SETSID
 	if (kill(-pid, sig))
 #else
