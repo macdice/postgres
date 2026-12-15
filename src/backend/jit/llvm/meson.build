@@ -61,13 +61,33 @@ endif
 
 # XXX: Need to determine proper version of the function cflags for clang
 bitcode_cflags = ['-fno-strict-aliasing', '-fwrapv']
-bitcode_cflags += get_option('c_args')
-bitcode_cflags += cppflags
+
+# clang is invoked via its gcc-compatible driver, which would interpret
+# MSVC-style options like "/DWIN32" as input file names.  When the main
+# compiler uses MSVC syntax, translate the preprocessor options and drop any
+# other MSVC-only options.
+foreach flag : get_option('c_args') + cppflags
+  if cc.get_argument_syntax() == 'msvc' and flag.startswith('/')
+    if flag.startswith('/D') or flag.startswith('/U') or flag.startswith('/I')
+      bitcode_cflags += '-' + flag.substring(1)
+    endif
+  else
+    bitcode_cflags += flag
+  endif
+endforeach
 
 # XXX: Worth improving on the logic to find directories here
 bitcode_cflags += '-I@BUILD_ROOT@/src/include'
 bitcode_cflags += '-I@BUILD_ROOT@/src/backend/utils/misc'
-bitcode_cflags += '-I@SOURCE_ROOT@/src/include'
+# Same source include directories as the rest of the build, which includes
+# platform specific ones like src/include/port/win32.
+foreach incdir : postgres_inc_d
+  if fs.is_absolute(incdir)
+    bitcode_cflags += '-I' + incdir
+  else
+    bitcode_cflags += '-I@SOURCE_ROOT@/' + incdir
+  endif
+endforeach
 
 
 # Note this is intentionally not installed to bitcodedir, as it's not for
