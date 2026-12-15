@@ -770,7 +770,7 @@ pgaio_uring_sq_from_io(PgAioHandle *ioh, struct io_uring_sqe *sqe)
 	switch ((PgAioOp) ioh->op)
 	{
 		case PGAIO_OP_READV:
-			iov = &pgaio_ctl->iovecs[ioh->iovec_off];
+			iov = pgaio_io_iovecs(ioh);
 			if (ioh->op_data.read.iov_length == 1)
 			{
 				io_uring_prep_read(sqe,
@@ -799,7 +799,7 @@ pgaio_uring_sq_from_io(PgAioHandle *ioh, struct io_uring_sqe *sqe)
 			break;
 
 		case PGAIO_OP_WRITEV:
-			iov = &pgaio_ctl->iovecs[ioh->iovec_off];
+			iov = pgaio_io_iovecs(ioh);
 			if (ioh->op_data.write.iov_length == 1)
 			{
 				io_uring_prep_write(sqe,

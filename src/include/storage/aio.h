@@ -299,6 +299,9 @@ extern void pgaio_io_get_wref(PgAioHandle *ioh, PgAioWaitRef *iow);
 /* functions in aio_io.c */
 struct iovec;
 extern int	pgaio_io_get_iovec(PgAioHandle *ioh, struct iovec **iov);
+#ifdef WIN32
+extern int	pgaio_io_set_file_segments(PgAioHandle *ioh, void **buffers, int nblocks);
+#endif
 
 extern PgAioOp pgaio_io_get_op(PgAioHandle *ioh);
 extern PgAioOpData *pgaio_io_get_op_data(PgAioHandle *ioh);

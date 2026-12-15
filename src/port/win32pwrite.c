@@ -3,7 +3,7 @@
  * win32pwrite.c
  *	  Implementation of pwrite(2) for Windows.
  *
- * Portions Copyright (c) 1996-2026, PostgreSQL Global Development Group
+ * Portions Copyright (c) 1996-2025, PostgreSQL Global Development Group
  *
  * IDENTIFICATION
  *	  src/port/win32pwrite.c
@@ -79,16 +79,16 @@ pg_pwrite(int fd, const void *buf, size_t size, pgoff_t offset)
 
 #ifndef FRONTEND
 /*
- * Special emulation of pwritev() that works with O_DIRECT | O_OVERLAPPED.
- * See pg_iovec.h for general emulation.
+ * Synchronous WriteFileGather() on a handle opened with O_DIRECT | O_OVERLAPPED.
+ * segments must be a NULL-terminated array of page-aligned page addresses,
+ * and size must be a multiple of the page size.
  */
 ssize_t
-pg_win32_direct_pwritev(int fd, const struct iovec *iov, int iovcnt, pgoff_t offset)
+pg_win32_pwrite_file_segments(int fd, FILE_SEGMENT_ELEMENT * segments,
+							  DWORD size, pgoff_t offset)
 {
-	FILE_SEGMENT_ELEMENT segments[PG_WIN32_FILE_SEGMENTS_MAX];
 	OVERLAPPED	overlapped = {0};
 	HANDLE		handle;
-	DWORD		size;
 	DWORD		result;
 
 	handle = (HANDLE) _get_osfhandle(fd);
@@ -98,18 +98,10 @@ pg_win32_direct_pwritev(int fd, const struct iovec *iov, int iovcnt, pgoff_t off
 		return -1;
 	}
 
-	size = pg_win32_iovec_to_file_segments(segments, lengthof(segments),
-										   iov, iovcnt);
-	if (size == 0)
-	{
-		errno = EINVAL;
-		return -1;
-	}
-
 	overlapped.Offset = (DWORD) offset;
 	overlapped.OffsetHigh = (DWORD) (offset >> 32);
 
-	/* If not synchronously written to kernel cache, we may need to wait. */
+	/* If not handled synchronously, we may need to wait. */
 	if (unlikely(!(overlapped.hEvent = completion_event())))
 		return -1;
 
@@ -132,5 +124,26 @@ pg_win32_direct_pwritev(int fd, const struct iovec *iov, int iovcnt, pgoff_t off
 	}
 
 	return result;
+}
+
+/*
+ * Special emulation of pwritev() that works with O_DIRECT | O_OVERLAPPED.
+ * See pg_iovec.h for general emulation.
+ */
+ssize_t
+pg_win32_direct_pwritev(int fd, const struct iovec *iov, int iovcnt, pgoff_t offset)
+{
+	FILE_SEGMENT_ELEMENT segments[PG_WIN32_FILE_SEGMENTS_MAX];
+	DWORD		size;
+
+	size = pg_win32_iovec_to_file_segments(segments, lengthof(segments),
+										   iov, iovcnt);
+	if (size == 0)
+	{
+		errno = EINVAL;
+		return -1;
+	}
+
+	return pg_win32_pwrite_file_segments(fd, segments, size, offset);
 }
 #endif

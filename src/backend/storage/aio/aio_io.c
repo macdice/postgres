@@ -43,7 +43,7 @@ pgaio_io_get_iovec(PgAioHandle *ioh, struct iovec **iov)
 {
 	Assert(ioh->state == PGAIO_HS_HANDED_OUT);
 
-	*iov = &pgaio_ctl->iovecs[ioh->iovec_off];
+	*iov = pgaio_io_iovecs(ioh);
 
 	return PG_IOV_MAX;
 }
@@ -107,6 +107,47 @@ pgaio_io_start_writev(PgAioHandle *ioh,
  * --------------------------------------------------------------------------------
  */
 
+#ifdef WIN32
+/*
+ * Build a handle's I/O vector directly in Windows' page-list format, for
+ * direct I/O.  Called instead of pgaio_io_get_iovec() and filling in iovecs.
+ * Returns the number of pages, to be passed as iovcnt to
+ * pgaio_io_start_readv() etc.
+ */
+int
+pgaio_io_set_file_segments(PgAioHandle *ioh, void **buffers, int nblocks)
+{
+	FILE_SEGMENT_ELEMENT *segs;
+	int			max_segs PG_USED_FOR_ASSERTS_ONLY =
+		pgaio_ctl->vecs_per_handle * PGAIO_SEGMENTS_PER_VEC;
+	int			nsegs = 0;
+
+	Assert(ioh->state == PGAIO_HS_HANDED_OUT);
+	Assert(ioh->vec_format == PGAIO_VEC_IOVEC);	/* the default */
+
+	ioh->vec_format = PGAIO_VEC_FILE_SEGMENTS;
+	segs = pgaio_io_file_segments(ioh);
+	Assert(nblocks > 0);
+	Assert(nblocks * (BLCKSZ / PG_WIN32_FILE_SEGMENT_SIZE) < max_segs);
+
+	for (int i = 0; i < nblocks; i++)
+	{
+		char	   *page = buffers[i];
+
+		Assert((uintptr_t) page % PG_WIN32_FILE_SEGMENT_SIZE == 0);
+		for (int j = 0; j < BLCKSZ / PG_WIN32_FILE_SEGMENT_SIZE; j++)
+		{
+			segs[nsegs].Alignment = 0;
+			segs[nsegs++].Buffer = PtrToPtr64(page);
+			page += PG_WIN32_FILE_SEGMENT_SIZE;
+		}
+	}
+	segs[nsegs].Alignment = 0;	/* terminator */
+
+	return nsegs;
+}
+#endif
+
 /*
  * Execute IO operation synchronously. This is implemented here, not in
  * method_sync.c, because other IO methods also might use it / fall back to
@@ -116,7 +157,6 @@ void
 pgaio_io_perform_synchronously(PgAioHandle *ioh)
 {
 	ssize_t		result = 0;
-	struct iovec *iov = &pgaio_ctl->iovecs[ioh->iovec_off];
 
 	START_CRIT_SECTION();
 
@@ -125,16 +165,34 @@ pgaio_io_perform_synchronously(PgAioHandle *ioh)
 	{
 		case PGAIO_OP_READV:
 			pgstat_report_wait_start(WAIT_EVENT_DATA_FILE_READ);
-			result = pg_preadv(ioh->op_data.read.fd, iov,
-							   ioh->op_data.read.iov_length,
-							   ioh->op_data.read.offset);
+#ifdef WIN32
+			if (ioh->vec_format == PGAIO_VEC_FILE_SEGMENTS)
+				result = pg_win32_pread_file_segments(ioh->op_data.read.fd,
+													  pgaio_io_file_segments(ioh),
+													  ioh->op_data.read.iov_length *
+													  PG_WIN32_FILE_SEGMENT_SIZE,
+													  ioh->op_data.read.offset);
+			else
+#endif
+				result = pg_preadv(ioh->op_data.read.fd, pgaio_io_iovecs(ioh),
+								   ioh->op_data.read.iov_length,
+								   ioh->op_data.read.offset);
 			pgstat_report_wait_end();
 			break;
 		case PGAIO_OP_WRITEV:
 			pgstat_report_wait_start(WAIT_EVENT_DATA_FILE_WRITE);
-			result = pg_pwritev(ioh->op_data.write.fd, iov,
-								ioh->op_data.write.iov_length,
-								ioh->op_data.write.offset);
+#ifdef WIN32
+			if (ioh->vec_format == PGAIO_VEC_FILE_SEGMENTS)
+				result = pg_win32_pwrite_file_segments(ioh->op_data.write.fd,
+													   pgaio_io_file_segments(ioh),
+													   ioh->op_data.write.iov_length *
+													   PG_WIN32_FILE_SEGMENT_SIZE,
+													   ioh->op_data.write.offset);
+			else
+#endif
+				result = pg_pwritev(ioh->op_data.write.fd, pgaio_io_iovecs(ioh),
+									ioh->op_data.write.iov_length,
+									ioh->op_data.write.offset);
 			pgstat_report_wait_end();
 			break;
 		case PGAIO_OP_INVALID:
@@ -225,7 +283,7 @@ pgaio_io_get_iovec_length(PgAioHandle *ioh, struct iovec **iov)
 {
 	Assert(ioh->state >= PGAIO_HS_DEFINED);
 
-	*iov = &pgaio_ctl->iovecs[ioh->iovec_off];
+	*iov = pgaio_io_iovecs(ioh);
 
 	switch ((PgAioOp) ioh->op)
 	{

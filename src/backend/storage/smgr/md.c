@@ -1018,13 +1018,23 @@ mdstartreadv(PgAioHandle *ioh,
 	if (nblocks_this_segment != nblocks)
 		elog(ERROR, "read crossing segment boundary");
 
-	iovcnt = pgaio_io_get_iovec(ioh, &iov);
+#ifdef WIN32
+	if (io_direct_flags & IO_DIRECT_DATA)
+	{
+		/* Build Windows' page list directly, ready for ReadFileScatter(). */
+		iovcnt = pgaio_io_set_file_segments(ioh, buffers, nblocks_this_segment);
+	}
+	else
+#endif
+	{
+		iovcnt = pgaio_io_get_iovec(ioh, &iov);
 
-	Assert(nblocks <= iovcnt);
+		Assert(nblocks <= iovcnt);
 
-	iovcnt = buffers_to_iovec(iov, buffers, nblocks_this_segment);
+		iovcnt = buffers_to_iovec(iov, buffers, nblocks_this_segment);
 
-	Assert(iovcnt <= nblocks_this_segment);
+		Assert(iovcnt <= nblocks_this_segment);
+	}
 
 	if (!(io_direct_flags & IO_DIRECT_DATA))
 		pgaio_io_set_flag(ioh, PGAIO_HF_BUFFERED);

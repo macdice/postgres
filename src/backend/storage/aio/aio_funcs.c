@@ -44,6 +44,17 @@ iov_byte_length(const struct iovec *iov, int cnt)
 	return len;
 }
 
+static size_t
+ioh_byte_length(const PgAioHandle *ioh, const struct iovec *iov, int cnt)
+{
+#ifdef WIN32
+	/* cnt counts pages */
+	if (ioh->vec_format == PGAIO_VEC_FILE_SEGMENTS)
+		return (size_t) cnt * PG_WIN32_FILE_SEGMENT_SIZE;
+#endif
+	return iov_byte_length(iov, cnt);
+}
+
 Datum
 pg_get_aios(PG_FUNCTION_ARGS)
 {
@@ -102,7 +113,7 @@ retry:
 		 * Safe to copy even if no iovec is used - we always reserve the
 		 * required space.
 		 */
-		memcpy(&iov_copy, &pgaio_ctl->iovecs[ioh_copy.iovec_off],
+		memcpy(&iov_copy, &pgaio_ctl->iovecs[ioh_copy.iovec_off].iov,
 			   PG_IOV_MAX * sizeof(struct iovec));
 
 		/*
@@ -184,12 +195,12 @@ retry:
 			case PGAIO_OP_READV:
 				values[5] = Int64GetDatum(ioh_copy.op_data.read.offset);
 				values[6] =
-					Int64GetDatum(iov_byte_length(iov_copy, ioh_copy.op_data.read.iov_length));
+					Int64GetDatum(ioh_byte_length(&ioh_copy, iov_copy, ioh_copy.op_data.read.iov_length));
 				break;
 			case PGAIO_OP_WRITEV:
 				values[5] = Int64GetDatum(ioh_copy.op_data.write.offset);
 				values[6] =
-					Int64GetDatum(iov_byte_length(iov_copy, ioh_copy.op_data.write.iov_length));
+					Int64GetDatum(ioh_byte_length(&ioh_copy, iov_copy, ioh_copy.op_data.write.iov_length));
 				break;
 		}
 

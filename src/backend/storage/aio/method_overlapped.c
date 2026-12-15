@@ -69,7 +69,6 @@
 #include "port/atomics.h"
 #include "port/pg_iovec.h"
 #include "storage/aio_internal.h"
-#include "storage/bufmgr.h"
 #include "storage/condition_variable.h"
 #include "storage/fd.h"
 #include "storage/proc.h"
@@ -103,7 +102,6 @@ StaticAssertDecl(sizeof(((PgAioOverlapped *) 0)->s) <= PG_CACHE_LINE_SIZE,
 /* Entry points for IoMethodOps. */
 static void pgaio_ov_shmem_request(void *arg);
 static void pgaio_ov_shmem_init(void *arg);
-static void pgaio_ov_init_backend(void);
 static int	pgaio_ov_submit(uint16 num_staged_ios, PgAioHandle **staged_ios);
 static void pgaio_ov_wait_one(PgAioHandle *ioh, uint64 ref_generation);
 
@@ -113,7 +111,6 @@ const IoMethodOps pgaio_overlapped_ops = {
 
 	.shmem_callbacks.request_fn = pgaio_ov_shmem_request,
 	.shmem_callbacks.init_fn = pgaio_ov_shmem_init,
-	.init_backend = pgaio_ov_init_backend,
 
 	.submit = pgaio_ov_submit,
 	.wait_one = pgaio_ov_wait_one,
@@ -128,13 +125,6 @@ static PgAioOverlapped *pgaio_ov_slots;
  */
 static HANDLE *pgaio_ov_postmaster_events;
 static uint32 pgaio_ov_postmaster_nevents;
-
-/*
- * Backend-local FILE_SEGMENT_ELEMENT arrays for scatter/gather I/O, one per
- * handle owned by this backend.  Only the submitting backend uses them.
- */
-static FILE_SEGMENT_ELEMENT *pgaio_ov_segments;
-static int	pgaio_ov_segments_per_io;
 
 
 static uint32
@@ -203,34 +193,10 @@ pgaio_ov_shmem_init(void *arg)
 	}
 }
 
-static void
-pgaio_ov_init_backend(void)
-{
-	/* One extra for the NULL terminator. */
-	pgaio_ov_segments_per_io =
-		(io_max_combine_limit * BLCKSZ) / PG_WIN32_FILE_SEGMENT_SIZE + 1;
-	pgaio_ov_segments =
-		MemoryContextAlloc(TopMemoryContext,
-						   mul_size(sizeof(FILE_SEGMENT_ELEMENT),
-									mul_size(pgaio_ov_segments_per_io,
-											 io_max_concurrency)));
-}
-
 static inline PgAioOverlapped *
 pgaio_ov_slot(PgAioHandle *ioh)
 {
 	return &pgaio_ov_slots[pgaio_io_get_id(ioh)];
-}
-
-static inline FILE_SEGMENT_ELEMENT *
-pgaio_ov_segments_for_io(PgAioHandle *ioh)
-{
-	int			local_id = pgaio_io_get_id(ioh) - pgaio_my_backend->io_handle_off;
-
-	Assert(ioh->owner_procno == MyProcNumber);
-	Assert(local_id >= 0 && local_id < io_max_concurrency);
-
-	return &pgaio_ov_segments[local_id * pgaio_ov_segments_per_io];
 }
 
 /*
@@ -262,12 +228,9 @@ pgaio_ov_result(OVERLAPPED *overlapped)
 static BOOL
 pgaio_ov_start_io(PgAioHandle *ioh, OVERLAPPED *overlapped)
 {
-	struct iovec *iov = &pgaio_ctl->iovecs[ioh->iovec_off];
-	FILE_SEGMENT_ELEMENT *segments;
 	HANDLE		h;
 	uint64		offset;
 	int			iovcnt;
-	DWORD		size;
 	bool		is_read;
 
 	switch (ioh->op)
@@ -298,8 +261,24 @@ pgaio_ov_start_io(PgAioHandle *ioh, OVERLAPPED *overlapped)
 	overlapped->Offset = (DWORD) offset;
 	overlapped->OffsetHigh = (DWORD) (offset >> 32);
 
-	if (iovcnt == 1)
+	if (ioh->vec_format == PGAIO_VEC_FILE_SEGMENTS)
 	{
+		/*
+		 * Direct I/O: md.c built the NULL-terminated page list in shared
+		 * memory, ready to use.  iovcnt counts pages.
+		 */
+		FILE_SEGMENT_ELEMENT *segments = pgaio_io_file_segments(ioh);
+		DWORD		size = (DWORD) iovcnt * PG_WIN32_FILE_SEGMENT_SIZE;
+
+		if (is_read)
+			return ReadFileScatter(h, segments, size, NULL, overlapped);
+		else
+			return WriteFileGather(h, segments, size, NULL, overlapped);
+	}
+	else if (iovcnt == 1)
+	{
+		struct iovec *iov = pgaio_io_iovecs(ioh);
+
 		if (is_read)
 			return ReadFile(h, iov->iov_base, iov->iov_len, NULL, overlapped);
 		else
@@ -307,26 +286,12 @@ pgaio_ov_start_io(PgAioHandle *ioh, OVERLAPPED *overlapped)
 	}
 
 	/*
-	 * Scatter/gather requires a handle opened with FILE_FLAG_NO_BUFFERING
-	 * (PG_O_DIRECT).  StartReadBuffers() avoids building multi-iovec reads
-	 * otherwise, so if we get here with a buffered handle the kernel will
-	 * report ERROR_INVALID_PARAMETER and the I/O will fail.
+	 * Windows has no vectored I/O for buffered handles.  StartReadBuffers()
+	 * avoids building multi-iovec reads in that case, so we shouldn't get
+	 * here.
 	 */
-	segments = pgaio_ov_segments_for_io(ioh);
-	size = pg_win32_iovec_to_file_segments(segments,
-										   pgaio_ov_segments_per_io,
-										   iov,
-										   iovcnt);
-	if (size == 0)
-	{
-		SetLastError(ERROR_INVALID_PARAMETER);
-		return FALSE;
-	}
-
-	if (is_read)
-		return ReadFileScatter(h, segments, size, NULL, overlapped);
-	else
-		return WriteFileGather(h, segments, size, NULL, overlapped);
+	SetLastError(ERROR_INVALID_PARAMETER);
+	return FALSE;
 }
 
 static int

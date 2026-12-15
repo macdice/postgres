@@ -743,6 +743,7 @@ pgaio_io_reclaim(PgAioHandle *ioh)
 	ioh->op = PGAIO_OP_INVALID;
 	ioh->target = PGAIO_TID_INVALID;
 	ioh->flags = 0;
+	ioh->vec_format = PGAIO_VEC_IOVEC;
 	ioh->num_callbacks = 0;
 	ioh->handle_data_len = 0;
 	ioh->report_return = NULL;

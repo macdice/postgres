@@ -39,7 +39,7 @@ const ShmemCallbacks AioShmemCallbacks = {
 
 static PgAioBackend *AioBackendShmemPtr;
 static PgAioHandle *AioHandleShmemPtr;
-static struct iovec *AioHandleIOVShmemPtr;
+static PgAioVec *AioHandleIOVShmemPtr;
 static uint64 *AioHandleDataShmemPtr;
 
 static uint32
@@ -74,12 +74,37 @@ AioHandleShmemSize(void)
 	return sz;
 }
 
+StaticAssertDecl(sizeof(PgAioVec) == sizeof(struct iovec),
+				 "PgAioVec must not make iovec arrays sparse");
+
+/*
+ * Number of PgAioVec elements in each handle's slice of the vector array.
+ * Also used as the stride for handle_data, which shares the index.
+ */
+static uint32
+AioVecsPerHandle(void)
+{
+	/* each IO handle can have up to io_max_combine_limit iovec objects */
+	uint32		n = io_max_combine_limit;
+
+#ifdef WIN32
+	{
+		/* ... or that many blocks as page segments, plus a terminator */
+		uint32		nsegs = io_max_combine_limit *
+			(BLCKSZ / PG_WIN32_FILE_SEGMENT_SIZE) + 1;
+
+		n = Max(n, (nsegs + PGAIO_SEGMENTS_PER_VEC - 1) / PGAIO_SEGMENTS_PER_VEC);
+	}
+#endif
+
+	return n;
+}
+
 static Size
 AioHandleIOVShmemSize(void)
 {
-	/* each IO handle can have up to io_max_combine_limit iovec objects */
-	return mul_size(sizeof(struct iovec),
-					mul_size(mul_size(io_max_combine_limit, AioProcs()),
+	return mul_size(sizeof(PgAioVec),
+					mul_size(mul_size(AioVecsPerHandle(), AioProcs()),
 							 io_max_concurrency));
 }
 
@@ -88,7 +113,7 @@ AioHandleDataShmemSize(void)
 {
 	/* each buffer referenced by an iovec can have associated data */
 	return mul_size(sizeof(uint64),
-					mul_size(mul_size(io_max_combine_limit, AioProcs()),
+					mul_size(mul_size(AioVecsPerHandle(), AioProcs()),
 							 io_max_concurrency));
 }
 
@@ -180,13 +205,14 @@ AioShmemInit(void *arg)
 {
 	uint32		io_handle_off = 0;
 	uint32		iovec_off = 0;
-	uint32		per_backend_iovecs = io_max_concurrency * io_max_combine_limit;
+	uint32		per_backend_iovecs = io_max_concurrency * AioVecsPerHandle();
 
 	pgaio_ctl->io_handle_count = AioProcs() * io_max_concurrency;
 	pgaio_ctl->iovec_count = AioProcs() * per_backend_iovecs;
 
 	pgaio_ctl->backend_state = AioBackendShmemPtr;
 	pgaio_ctl->io_handles = AioHandleShmemPtr;
+	pgaio_ctl->vecs_per_handle = AioVecsPerHandle();
 	pgaio_ctl->iovecs = AioHandleIOVShmemPtr;
 	pgaio_ctl->handle_data = AioHandleDataShmemPtr;
 
@@ -215,11 +241,12 @@ AioShmemInit(void *arg)
 			ioh->num_callbacks = 0;
 			ioh->distilled_result.status = PGAIO_RS_UNKNOWN;
 			ioh->flags = 0;
+			ioh->vec_format = PGAIO_VEC_IOVEC;
 
 			ConditionVariableInit(&ioh->cv);
 
 			dclist_push_tail(&bs->idle_ios, &ioh->node);
-			iovec_off += io_max_combine_limit;
+			iovec_off += AioVecsPerHandle();
 		}
 	}
 
