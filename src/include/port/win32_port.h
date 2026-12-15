@@ -581,13 +581,16 @@ extern BOOL AddUserToTokenDacl(HANDLE hToken);
 #define HAVE_BUGGY_STRTOF 1
 #endif
 
+/* defined in port/pg_iovec.h */
+struct iovec;
+
 /* in port/win32pread.c */
 extern ssize_t pg_pread(int fd, void *buf, size_t size, pgoff_t offset);
-extern ssize_t pg_win32_direct_preadv(int fd, struct iovec *iovec, int iovcnt, pgoff_t offset);
+extern ssize_t pg_win32_direct_preadv(int fd, const struct iovec *iovec, int iovcnt, pgoff_t offset);
 
 /* in port/win32pwrite.c */
 extern ssize_t pg_pwrite(int fd, const void *buf, size_t size, pgoff_t offset);
-extern ssize_t pg_win32_direct_pwritev(int fd, struct iovec *iovec, int iovcnt, pgoff_t offset);
+extern ssize_t pg_win32_direct_pwritev(int fd, const struct iovec *iovec, int iovcnt, pgoff_t offset);
 
 /*
  * This should in theory be GetSystemInfo()'s dwPageSize, but it's
@@ -597,13 +600,16 @@ extern ssize_t pg_win32_direct_pwritev(int fd, struct iovec *iovec, int iovcnt, 
  */
 #define PG_WIN32_FILE_SEGMENT_SIZE PG_IO_ALIGN_SIZE
 
-/* Max segments expected for block-oriented I/O. */
-#define PG_WIN32_FILE_SEGMENTS_MAX (PG_IOV_MAX * (BLCKSZ / PG_IO_ALIGN_SIZE))
+/*
+ * Max segments expected for block-oriented I/O, plus one for the NULL
+ * terminator required by ReadFileScatter() and WriteFileGather().
+ */
+#define PG_WIN32_FILE_SEGMENTS_MAX (PG_IOV_MAX * (BLCKSZ / PG_IO_ALIGN_SIZE) + 1)
 
 /* in port/win32common.c */
 extern DWORD pg_win32_iovec_to_file_segments(FILE_SEGMENT_ELEMENT * segments,
 											 int maxsegments,
-											 struct iovec *iov,
+											 const struct iovec *iov,
 											 int iovcnt);
 
 #endif							/* PG_WIN32_PORT_H */

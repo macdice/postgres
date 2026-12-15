@@ -70,33 +70,44 @@ pgwin32_get_file_type(HANDLE hFile)
  * function produces from Unix iovec format.  All iovecs must be aligned to
  * PG_WIN32_FILE_SEGMENT_SIZE (but they always are in PostgreSQL when using
  * direct I/O, and vectored I/O is only available on Windows with direct I/O).
- * Returns zero on badly aligned or input that would exceed maxsegments.
+ *
+ * ReadFileScatter() and WriteFileGather() require the array to be terminated
+ * with a NULL element, so maxsegments must include space for that.
+ *
+ * Returns the total size in bytes, or zero if the input is badly aligned or
+ * would exceed maxsegments.
  */
 DWORD
 pg_win32_iovec_to_file_segments(FILE_SEGMENT_ELEMENT * segments,
 								int maxsegments,
-								struct iovec *iov,
+								const struct iovec *iov,
 								int iovcnt)
 {
-	DWORD		nsegments = 0;
+	int			nsegments = 0;
 
 	for (int i = 0; i < iovcnt; ++i)
 	{
 		char	   *base = iov[i].iov_base;
 		size_t		len = iov[i].iov_len;
 
-		if (nsegments > maxsegments ||
-			((intptr_t) base) % PG_WIN32_FILE_SEGMENT_SIZE != 0 ||
-			len % PG_WIN32_FILE_SEGMENT_SIZE != 0)
+		if (((uintptr_t) base) % PG_WIN32_FILE_SEGMENT_SIZE != 0 ||
+			len % PG_WIN32_FILE_SEGMENT_SIZE != 0 ||
+			len / PG_WIN32_FILE_SEGMENT_SIZE >= (size_t) (maxsegments - nsegments))
 			return 0;
 
 		while (len > 0)
 		{
-			segments[nsegments++].Buffer = base;
+			segments[nsegments].Alignment = 0;
+			segments[nsegments++].Buffer = PtrToPtr64(base);
 			base += PG_WIN32_FILE_SEGMENT_SIZE;
 			len -= PG_WIN32_FILE_SEGMENT_SIZE;
 		}
 	}
 
-	return nsegments * PG_WIN32_FILE_SEGMENT_SIZE;
+	/* Terminator (there is space, because of the >= check above). */
+	if (nsegments >= maxsegments)
+		return 0;
+	segments[nsegments].Alignment = 0;
+
+	return (DWORD) nsegments * PG_WIN32_FILE_SEGMENT_SIZE;
 }
