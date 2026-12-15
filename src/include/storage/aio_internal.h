@@ -411,6 +411,9 @@ extern PGDLLIMPORT const IoMethodOps pgaio_worker_ops;
 #ifdef IOMETHOD_IO_URING_ENABLED
 extern PGDLLIMPORT const IoMethodOps pgaio_uring_ops;
 #endif
+#ifdef IOMETHOD_OVERLAPPED_ENABLED
+extern PGDLLIMPORT const IoMethodOps pgaio_overlapped_ops;
+#endif
 
 extern PGDLLIMPORT const IoMethodOps *pgaio_method_ops;
 extern PGDLLIMPORT PgAioCtl *pgaio_ctl;

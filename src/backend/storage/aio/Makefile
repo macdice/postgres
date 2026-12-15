@@ -16,6 +16,7 @@ OBJS = \
 	aio_io.o \
 	aio_target.o \
 	method_io_uring.o \
+	method_overlapped.o \
 	method_sync.o \
 	method_worker.o \
 	read_stream.o

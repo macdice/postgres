@@ -22,12 +22,14 @@
 #include "catalog/pg_type.h"
 #include "fmgr.h"
 #include "funcapi.h"
+#include "port/pg_iovec.h"
 #include "storage/aio.h"
 #include "storage/aio_internal.h"
 #include "storage/buf_internals.h"
 #include "storage/bufmgr.h"
 #include "storage/checksum.h"
 #include "storage/condition_variable.h"
+#include "storage/fd.h"
 #include "storage/lwlock.h"
 #include "storage/proc.h"
 #include "storage/procnumber.h"
@@ -686,6 +688,18 @@ buffer_call_terminate_io(PG_FUNCTION_ARGS)
 			errhidestmt(true), errhidecontext(true));
 
 	PG_RETURN_VOID();
+}
+
+/*
+ * Is vectored I/O emulated for relation data in this configuration?  If so,
+ * StartReadBuffers() may split reads at buffers that aren't adjacent in
+ * memory (currently only Windows without direct I/O).
+ */
+PG_FUNCTION_INFO_V1(vectored_io_emulated);
+Datum
+vectored_io_emulated(PG_FUNCTION_ARGS)
+{
+	PG_RETURN_BOOL(pg_iov_emulated(io_direct_flags & IO_DIRECT_DATA));
 }
 
 PG_FUNCTION_INFO_V1(read_buffers);

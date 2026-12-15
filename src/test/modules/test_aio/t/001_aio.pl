@@ -50,6 +50,24 @@ foreach my $method (@methods)
 	$node->stop();
 }
 
+# io_method=overlapped only uses ReadFileScatter() with direct I/O, so test
+# that too.
+if (grep { $_ eq 'overlapped' } @methods)
+{
+	my $node = PostgreSQL::Test::Cluster->new('overlapped_direct');
+
+	$node->init();
+	$node->append_conf(
+		'postgresql.conf', qq(
+io_method=overlapped
+debug_io_direct=data
+));
+	TestAio::configure($node);
+	$node->start();
+	test_io_method('overlapped', $node);
+	$node->stop();
+}
+
 done_testing();
 
 
@@ -116,6 +134,101 @@ sub query_wait_block
 	$node->poll_query_until('postgres', $waitquery, $waitfor);
 	ok(1, "$io_method: $name: observed $waitfor wait event");
 }
+
+# Is vectored I/O emulated for relation data in this node's configuration
+# (currently only Windows without direct I/O)?  Then StartReadBuffers() may
+# also split reads wherever the buffers aren't adjacent in memory.
+sub vectored_io_emulated
+{
+	my $psql = shift;
+
+	return $psql->query_safe('SELECT vectored_io_emulated()') eq 't';
+}
+
+# Check rows of read_buffers() output (blockoff|blocknum|...|nblocks, one I/O
+# per row) against the expected rows.  Normally they must match exactly.  If
+# vectored I/O is emulated, the actual I/Os need only refine the expected
+# ones: each expected I/O must be covered, in order, by one or more actual
+# I/Os with the same columns other than nblocks.
+sub read_buffers_match
+{
+	my $emulated = shift;
+	my $actual = shift;
+	my @expected = @_;
+	my @actual = split /\n/, $actual;
+	my $a = 0;
+
+	return 1 if $actual eq join("\n", @expected);
+	return 0 unless $emulated;
+
+	foreach my $e (@expected)
+	{
+		my @ec = split /\|/, $e, -1;
+		my ($off, $blk, $n) = ($ec[0], $ec[1], $ec[-1]);
+		my $flags = join('|', @ec[ 2 .. $#ec - 1 ]);
+
+		while ($n > 0)
+		{
+			return 0 if $a > $#actual;
+			my @ac = split /\|/, $actual[ $a++ ], -1;
+			return 0 if scalar(@ac) != scalar(@ec);
+			return 0 if $ac[0] != $off || $ac[1] != $blk;
+			return 0 if join('|', @ac[ 2 .. $#ac - 1 ]) ne $flags;
+			return 0 if $ac[-1] < 1 || $ac[-1] > $n;
+			$off += $ac[-1];
+			$blk += $ac[-1];
+			$n -= $ac[-1];
+		}
+	}
+
+	return $a == scalar(@actual);
+}
+
+# Like psql_like() for a read_buffers() query, with the expected I/Os given
+# as rows.  See read_buffers_match().
+sub read_buffers_like
+{
+	local $Test::Builder::Level = $Test::Builder::Level + 1;
+	my $io_method = shift;
+	my $emulated = shift;
+	my $psql = shift;
+	my $name = shift;
+	my $sql = shift;
+	my @expected = @_;
+	my ($cmdret, $output);
+
+	($output, $cmdret) = $psql->query($sql);
+
+	ok(read_buffers_match($emulated, $output, @expected),
+		"$io_method: $name: expected stdout")
+	  or diag("got:\n$output\nexpected:\n" . join("\n", @expected));
+	like($psql->{stderr}, qr/^$/, "$io_method: $name: expected stderr");
+	$psql->{stderr} = '';
+
+	return $output;
+}
+
+# Wait for the result of a read_buffers() query started with
+# query_wait_block(), which must be followed by SELECT 'read_buffers_done',
+# and check it with read_buffers_match().
+sub read_buffers_wait_like
+{
+	local $Test::Builder::Level = $Test::Builder::Level + 1;
+	my $io_method = shift;
+	my $emulated = shift;
+	my $psql = shift;
+	my $name = shift;
+	my @expected = @_;
+
+	pump_until($psql->{run}, $psql->{timeout}, \$psql->{stdout},
+		qr/read_buffers_done/);
+	my ($output) = $psql->{stdout} =~ /^\s*(.*?)\s*read_buffers_done/s;
+	ok(read_buffers_match($emulated, $output, @expected),
+		"$io_method: $name")
+	  or diag("got:\n$output\nexpected:\n" . join("\n", @expected));
+	$psql->{stdout} = '';
+}
+
 
 # Returns count of checksum failures for the specified database or for shared
 # relations, if $datname is undefined.
@@ -1448,6 +1561,7 @@ sub test_read_buffers
 
 	my $psql_a = $node->background_psql('postgres', on_error_stop => 0);
 	my $psql_b = $node->background_psql('postgres', on_error_stop => 0);
+	my $emulated = vectored_io_emulated($psql_a);
 
 	$psql_a->query_safe(
 		qq(
@@ -1461,118 +1575,129 @@ INSERT INTO tmp_ok SELECT generate_series(1, 5000);
 
 		# check that consecutive misses are combined into one read
 		$psql_a->query_safe(qq|SELECT evict_rel('$table')|);
-		psql_like(
+		read_buffers_like(
 			$io_method,
+			$emulated,
 			$psql_a,
 			"$persistency: read buffers, combine, block 0-1",
 			qq|SELECT blockoff, blocknum, io_reqd, nblocks FROM read_buffers('$table', 0, 2)|,
-			qr/^0\|0\|t\|2$/,
-			qr/^$/);
+			"0|0|t|2");
 
 		# but if we do it again, i.e. it's in the buffer pool, there will be
 		# two operations
-		psql_like(
+		read_buffers_like(
 			$io_method,
+			$emulated,
 			$psql_a,
 			"$persistency: read buffers, doesn't combine hits, block 0-1",
 			qq|SELECT blockoff, blocknum, io_reqd, nblocks FROM read_buffers('$table', 0, 2)|,
-			qr/^0\|0\|f\|1\n1\|1\|f\|1$/,
-			qr/^$/);
+			"0|0|f|1",
+			"1|1|f|1");
 
 		# Check that a larger read interrupted by a hit works
-		psql_like(
+		read_buffers_like(
 			$io_method,
+			$emulated,
 			$psql_a,
 			"$persistency: read buffers, prep, block 3",
 			qq|SELECT blockoff, blocknum, io_reqd, nblocks FROM read_buffers('$table', 3, 1)|,
-			qr/^0\|3\|t\|1$/,
-			qr/^$/);
-		psql_like(
+			"0|3|t|1");
+		read_buffers_like(
 			$io_method,
+			$emulated,
 			$psql_a,
 			"$persistency: read buffers, interrupted by hit on 3, block 2-5",
 			qq|SELECT blockoff, blocknum, io_reqd, nblocks FROM read_buffers('$table', 2, 4)|,
-			qr/^0\|2\|t\|1\n1\|3\|f\|1\n2\|4\|t\|2$/,
-			qr/^$/);
+			"0|2|t|1",
+			"1|3|f|1",
+			"2|4|t|2");
 
 
 		# Verify that a read with an initial buffer hit works
 		$psql_a->query_safe(qq|SELECT evict_rel('$table')|);
-		psql_like(
+		read_buffers_like(
 			$io_method,
+			$emulated,
 			$psql_a,
 			"$persistency: read buffers, miss, block 0",
 			qq|SELECT blockoff, blocknum, io_reqd, nblocks FROM read_buffers('$table', 0, 1)|,
-			qr/^0\|0\|t\|1$/,
-			qr/^$/);
-		psql_like(
+			"0|0|t|1");
+		read_buffers_like(
 			$io_method,
+			$emulated,
 			$psql_a,
 			"$persistency: read buffers, hit, block 0",
 			qq|SELECT blockoff, blocknum, io_reqd, nblocks FROM read_buffers('$table', 0, 1)|,
-			qr/^0\|0\|f\|1$/,
-			qr/^$/);
-		psql_like(
+			"0|0|f|1");
+		read_buffers_like(
 			$io_method,
+			$emulated,
 			$psql_a,
 			"$persistency: read buffers, miss, block 1",
 			qq|SELECT blockoff, blocknum, io_reqd, nblocks FROM read_buffers('$table', 1, 1)|,
-			qr/^0\|1\|t\|1$/,
-			qr/^$/);
-		psql_like(
+			"0|1|t|1");
+		read_buffers_like(
 			$io_method,
+			$emulated,
 			$psql_a,
 			"$persistency: read buffers, hit, block 1",
 			qq|SELECT blockoff, blocknum, io_reqd, nblocks FROM read_buffers('$table', 1, 1)|,
-			qr/^0\|1\|f\|1$/,
-			qr/^$/);
-		psql_like(
+			"0|1|f|1");
+		read_buffers_like(
 			$io_method,
+			$emulated,
 			$psql_a,
 			"$persistency: read buffers, hit, block 0-1",
 			qq|SELECT blockoff, blocknum, io_reqd, nblocks FROM read_buffers('$table', 0, 2)|,
-			qr/^0\|0\|f\|1\n1\|1\|f\|1$/,
-			qr/^$/);
-		psql_like(
+			"0|0|f|1",
+			"1|1|f|1");
+		read_buffers_like(
 			$io_method,
+			$emulated,
 			$psql_a,
 			"$persistency: read buffers, hit 0-1, miss 2",
 			qq|SELECT blockoff, blocknum, io_reqd, nblocks FROM read_buffers('$table', 0, 3)|,
-			qr/^0\|0\|f\|1\n1\|1\|f\|1\n2\|2\|t\|1$/,
-			qr/^$/);
+			"0|0|f|1",
+			"1|1|f|1",
+			"2|2|t|1");
 
 		# Verify that a read with an initial miss and trailing buffer hit(s) works
 		$psql_a->query_safe(qq|SELECT invalidate_rel_block('$table', 0)|);
-		psql_like(
+		read_buffers_like(
 			$io_method,
+			$emulated,
 			$psql_a,
 			"$persistency: read buffers, miss 0, hit 1-2",
 			qq|SELECT blockoff, blocknum, io_reqd, nblocks FROM read_buffers('$table', 0, 3)|,
-			qr/^0\|0\|t\|1\n1\|1\|f\|1\n2\|2\|f\|1$/,
-			qr/^$/);
+			"0|0|t|1",
+			"1|1|f|1",
+			"2|2|f|1");
 		$psql_a->query_safe(qq|SELECT invalidate_rel_block('$table', 1)|);
 		$psql_a->query_safe(qq|SELECT invalidate_rel_block('$table', 2)|);
 		$psql_a->query_safe(qq|SELECT * FROM read_buffers('$table', 3, 2)|);
-		psql_like(
+		read_buffers_like(
 			$io_method,
+			$emulated,
 			$psql_a,
 			"$persistency: read buffers, miss 1-2, hit 3-4",
 			qq|SELECT blockoff, blocknum, io_reqd, nblocks FROM read_buffers('$table', 1, 4)|,
-			qr/^0\|1\|t\|2\n2\|3\|f\|1\n3\|4\|f\|1$/,
-			qr/^$/);
+			"0|1|t|2",
+			"2|3|f|1",
+			"3|4|f|1");
 
 		# Verify that we aren't doing reads larger than
 		# io_combine_limit. That's just enforced in read_buffers() function,
 		# but kinda still worth testing.
 		$psql_a->query_safe(qq|SELECT evict_rel('$table')|);
 		$psql_a->query_safe(qq|SET io_combine_limit=3|);
-		psql_like(
+		read_buffers_like(
 			$io_method,
+			$emulated,
 			$psql_a,
 			"$persistency: read buffers, io_combine_limit has effect",
 			qq|SELECT blockoff, blocknum, io_reqd, nblocks FROM read_buffers('$table', 1, 5)|,
-			qr/^0\|1\|t\|3\n3\|4\|t\|2$/,
-			qr/^$/);
+			"0|1|t|3",
+			"3|4|t|2");
 		$psql_a->query_safe(qq|RESET io_combine_limit|);
 
 
@@ -1585,37 +1710,41 @@ INSERT INTO tmp_ok SELECT generate_series(1, 5000);
 		$psql_a->query_safe(qq|SELECT evict_rel('$table')|);
 		$psql_a->query_safe(
 			qq|SELECT read_rel_block_ll('$table', 1, wait_complete=>false)|);
-		psql_like(
+		read_buffers_like(
 			$io_method,
+			$emulated,
 			$psql_a,
 			"$persistency: read buffers, in-progress 1, read 1-3",
 			qq|SELECT blockoff, blocknum, io_reqd and not foreign_io, nblocks FROM read_buffers('$table', 1, 3)|,
-			qr/^0\|1\|f\|1\n1\|2\|t\|2$/,
-			qr/^$/);
+			"0|1|f|1",
+			"1|2|t|2");
 
 		# Test in-progress IO in the middle block of the range
 		$psql_a->query_safe(qq|SELECT evict_rel('$table')|);
 		$psql_a->query_safe(
 			qq|SELECT read_rel_block_ll('$table', 2, wait_complete=>false)|);
-		psql_like(
+		read_buffers_like(
 			$io_method,
+			$emulated,
 			$psql_a,
 			"$persistency: read buffers, in-progress 2, read 1-3",
 			qq|SELECT blockoff, blocknum, io_reqd and not foreign_io, nblocks FROM read_buffers('$table', 1, 3)|,
-			qr/^0\|1\|t\|1\n1\|2\|f\|1\n2\|3\|t\|1$/,
-			qr/^$/);
+			"0|1|t|1",
+			"1|2|f|1",
+			"2|3|t|1");
 
 		# Test in-progress IO on the last block of the range
 		$psql_a->query_safe(qq|SELECT evict_rel('$table')|);
 		$psql_a->query_safe(
 			qq|SELECT read_rel_block_ll('$table', 3, wait_complete=>false)|);
-		psql_like(
+		read_buffers_like(
 			$io_method,
+			$emulated,
 			$psql_a,
 			"$persistency: read buffers, in-progress 3, read 1-3",
 			qq|SELECT blockoff, blocknum, io_reqd and not foreign_io, nblocks FROM read_buffers('$table', 1, 3)|,
-			qr/^0\|1\|t\|2\n2\|3\|f\|1$/,
-			qr/^$/);
+			"0|1|t|2",
+			"2|3|f|1");
 	}
 
 	# The remaining tests don't make sense for temp tables, as they are
@@ -1641,18 +1770,16 @@ INSERT INTO tmp_ok SELECT generate_series(1, 5000);
 			$node,
 			$psql_a,
 			"$persistency: read buffers blocks waiting for concurrent IO",
-			qq|SELECT blockoff, blocknum, io_reqd, foreign_io, nblocks FROM read_buffers('$table', 1, 5);\n|,
+			qq|SELECT blockoff, blocknum, io_reqd, foreign_io, nblocks FROM read_buffers('$table', 1, 5);\nSELECT 'read_buffers_done'|,
 			"BufferIo",
 			1);
 		$psql_b->query_safe(
 			qq|SELECT buffer_call_terminate_io($buf_id, for_input=>true, succeed=>false, io_error=>false, release_aio=>false)|
 		);
 		# Because no IO wref was assigned, block 3 should not report foreign IO
-		pump_until($psql_a->{run}, $psql_a->{timeout}, \$psql_a->{stdout},
-			qr/0\|1\|t\|f\|2\n2\|3\|t\|f\|3/);
-		ok(1,
-			"$io_method: $persistency: IO was split due to concurrent failed IO"
-		);
+		read_buffers_wait_like($io_method, $emulated, $psql_a,
+			"$persistency: IO was split due to concurrent failed IO",
+			"0|1|t|f|2", "2|3|t|f|3");
 
 		# Same as before, except the concurrent IO succeeds this time
 		$psql_a->query_safe(qq|SELECT evict_rel('$table')|);
@@ -1667,18 +1794,16 @@ INSERT INTO tmp_ok SELECT generate_series(1, 5000);
 			$node,
 			$psql_a,
 			"$persistency: read buffers blocks waiting for concurrent IO",
-			qq|SELECT blockoff, blocknum, io_reqd, foreign_io, nblocks FROM read_buffers('$table', 1, 5);\n|,
+			qq|SELECT blockoff, blocknum, io_reqd, foreign_io, nblocks FROM read_buffers('$table', 1, 5);\nSELECT 'read_buffers_done'|,
 			"BufferIo",
 			1);
 		$psql_b->query_safe(
 			qq|SELECT buffer_call_terminate_io($buf_id, for_input=>true, succeed=>true, io_error=>false, release_aio=>false)|
 		);
 		# Because no IO wref was assigned, block 3 should not report foreign IO
-		pump_until($psql_a->{run}, $psql_a->{timeout}, \$psql_a->{stdout},
-			qr/0\|1\|t\|f\|2\n2\|3\|f\|f\|1\n3\|4\|t\|f\|2/);
-		ok(1,
-			"$io_method: $persistency: IO was split due to concurrent successful IO"
-		);
+		read_buffers_wait_like($io_method, $emulated, $psql_a,
+			"$persistency: IO was split due to concurrent successful IO",
+			"0|1|t|f|2", "2|3|f|f|1", "3|4|t|f|2");
 	}
 
 	$psql_a->quit();
@@ -1694,9 +1819,10 @@ sub test_read_buffers_inject
 
 	my $psql_a = $node->background_psql('postgres', on_error_stop => 0);
 	my $psql_b = $node->background_psql('postgres', on_error_stop => 0);
+	my $emulated = vectored_io_emulated($psql_a);
 	my $psql_c = $node->background_psql('postgres', on_error_stop => 0);
 
-	my $expected;
+	my @expected;
 
 	# We can't easily test waiting for foreign IOs on temporary tables, as the
 	# waiting in the completion hook will just stall the backend. For worker
@@ -1739,7 +1865,7 @@ sub test_read_buffers_inject
 		$node,
 		$psql_a,
 		"$persistency: read 1-4, blocked on in-progress 1",
-		qq|SELECT blockoff, blocknum, io_reqd, foreign_io, nblocks FROM read_buffers('$table', 1, 4)|,
+		qq|SELECT blockoff, blocknum, io_reqd, foreign_io, nblocks FROM read_buffers('$table', 1, 4);\nSELECT 'read_buffers_done'|,
 		"AioIoCompletion",
 		1);
 
@@ -1755,20 +1881,17 @@ sub test_read_buffers_inject
 	if ($io_method ne 'sync')
 	{
 		# A foreign IO covering block 1, and one IO covering blocks 2-4.
-		$expected = qr/0\|1\|t\|t\|1\n1\|2\|t\|f\|3/;
+		@expected = ("0|1|t|t|1", "1|2|t|f|3");
 	}
 	else
 	{
 		# One IO covering everything, as that's what StartReadBuffers() will
 		# return for something with misses in sync mode.
-		$expected = qr/0\|1\|t\|f\|4/;
+		@expected = ("0|1|t|f|4");
 	}
-	pump_until($psql_a->{run}, $psql_a->{timeout}, \$psql_a->{stdout},
-		$expected);
-	ok(1,
-		"$io_method: $persistency: read 1-3, blocked on in-progress 1, see expected result"
-	);
-	$psql_a->{stdout} = '';
+	read_buffers_wait_like($io_method, $emulated, $psql_a,
+		"$persistency: read 1-3, blocked on in-progress 1, see expected result",
+		@expected);
 
 
 	###
@@ -1807,7 +1930,7 @@ sub test_read_buffers_inject
 		$psql_a,
 		"$persistency: read 0-3, blocked on in-progress 2+3",
 		qq|SELECT blockoff, blocknum, io_reqd, foreign_io, nblocks FROM
-read_buffers('$table', 0, 4)|,
+read_buffers('$table', 0, 4);\nSELECT 'read_buffers_done'|,
 		"AioIoCompletion", 1);
 
 	# C: Release B from completion hook
@@ -1821,20 +1944,17 @@ read_buffers('$table', 0, 4)|,
 	{
 		# One IO covering blocks 0-1, A foreign IO covering block 2, and a
 		# foreign IO covering block 3 (same wref as for block 2).
-		$expected = qr/0\|0\|t\|f\|2\n2\|2\|t\|t\|1\n3\|3\|t\|t\|1/;
+		@expected = ("0|0|t|f|2", "2|2|t|t|1", "3|3|t|t|1");
 	}
 	else
 	{
 		# One IO covering everything, as that's what StartReadBuffers() will
 		# return for something with misses in sync mode.
-		$expected = qr/0\|0\|t\|f\|4/;
+		@expected = ("0|0|t|f|4");
 	}
-	pump_until($psql_a->{run}, $psql_a->{timeout}, \$psql_a->{stdout},
-		$expected);
-	ok(1,
-		"$io_method: $persistency: read 0-3, blocked on in-progress 2+3, see expected result"
-	);
-	$psql_a->{stdout} = '';
+	read_buffers_wait_like($io_method, $emulated, $psql_a,
+		"$persistency: read 0-3, blocked on in-progress 2+3, see expected result",
+		@expected);
 
 
 	$psql_a->quit();

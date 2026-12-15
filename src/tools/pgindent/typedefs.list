@@ -2260,6 +2260,7 @@ PgAioHandleFlags
 PgAioHandleState
 PgAioOp
 PgAioOpData
+PgAioOverlapped
 PgAioResult
 PgAioResultStatus
 PgAioReturn

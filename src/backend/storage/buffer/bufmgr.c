@@ -52,6 +52,7 @@
 #include "pg_trace.h"
 #include "pgstat.h"
 #include "postmaster/bgwriter.h"
+#include "port/pg_iovec.h"
 #include "storage/aio.h"
 #include "storage/buf_internals.h"
 #include "storage/bufmgr.h"
@@ -1384,6 +1385,7 @@ StartReadBuffersImpl(ReadBuffersOperation *operation,
 	bool		did_start_io;
 	IOContext	io_context;
 	IOObject	io_object;
+	bool		stop_on_discontiguous_buffer;
 
 	Assert(*nblocks == 1 || allow_forwarding);
 	Assert(*nblocks > 0);
@@ -1405,6 +1407,15 @@ StartReadBuffersImpl(ReadBuffersOperation *operation,
 		io_context = IOContextForStrategy(operation->strategy);
 		io_object = IOOBJECT_RELATION;
 	}
+
+	/*
+	 * If this configuration can't use vectored I/O, then avoid the loop-based
+	 * synchronous fallback or AIO failures by stopping at a non-contiguous
+	 * buffer address.  In practice only Windows buffered I/O is affected, and
+	 * this is constant-folded away on other platforms.
+	 */
+	stop_on_discontiguous_buffer = *nblocks > 1 &&
+		pg_iov_emulated(io_direct_flags & IO_DIRECT_DATA);
 
 	for (int i = 0; i < actual_nblocks; ++i)
 	{
@@ -1504,6 +1515,15 @@ StartReadBuffersImpl(ReadBuffersOperation *operation,
 			 * Check how many blocks we can cover with the same IO. The smgr
 			 * implementation might e.g. be limited due to a segment boundary.
 			 */
+			if (stop_on_discontiguous_buffer &&
+				i > 0 &&
+				(char *) BufferGetBlock(buffers[i - 1]) + BLCKSZ !=
+				(char *) BufferGetBlock(buffers[i]))
+			{
+				/* Leave buffers[i] pinned, to be forwarded to the next call. */
+				actual_nblocks = i;
+				break;
+			}
 			if (i == 0 && actual_nblocks > 1)
 			{
 				maxcombine = smgrmaxcombine(operation->smgr,
