@@ -69,7 +69,6 @@
 #include "port/atomics.h"
 #include "port/pg_iovec.h"
 #include "storage/aio_internal.h"
-#include "storage/bufmgr.h"
 #include "storage/condition_variable.h"
 #include "storage/fd.h"
 #include "storage/proc.h"
@@ -103,7 +102,6 @@ StaticAssertDecl(sizeof(((PgAioOverlapped *) 0)->s) <= PG_CACHE_LINE_SIZE,
 /* Entry points for IoMethodOps. */
 static void pgaio_ov_shmem_request(void *arg);
 static void pgaio_ov_shmem_init(void *arg);
-static void pgaio_ov_init_backend(void);
 static bool pgaio_ov_needs_synchronous_execution(PgAioHandle *ioh);
 static int	pgaio_ov_submit(uint16 num_staged_ios, PgAioHandle **staged_ios);
 static void pgaio_ov_wait_one(PgAioHandle *ioh, uint64 ref_generation);
@@ -114,7 +112,6 @@ const IoMethodOps pgaio_overlapped_ops = {
 
 	.shmem_callbacks.request_fn = pgaio_ov_shmem_request,
 	.shmem_callbacks.init_fn = pgaio_ov_shmem_init,
-	.init_backend = pgaio_ov_init_backend,
 
 	.needs_synchronous_execution = pgaio_ov_needs_synchronous_execution,
 	.submit = pgaio_ov_submit,
@@ -130,13 +127,6 @@ static PgAioOverlapped *pgaio_ov_slots;
  */
 static HANDLE *pgaio_ov_postmaster_events;
 static uint32 pgaio_ov_postmaster_nevents;
-
-/*
- * Backend-local FILE_SEGMENT_ELEMENT arrays for scatter/gather I/O, one per
- * handle owned by this backend.  Only the submitting backend uses them.
- */
-static FILE_SEGMENT_ELEMENT *pgaio_ov_segments;
-static int	pgaio_ov_segments_per_io;
 
 
 static uint32
@@ -205,34 +195,10 @@ pgaio_ov_shmem_init(void *arg)
 	}
 }
 
-static void
-pgaio_ov_init_backend(void)
-{
-	/* One extra for the NULL terminator. */
-	pgaio_ov_segments_per_io =
-		(io_max_combine_limit * BLCKSZ) / PG_WIN32_FILE_SEGMENT_SIZE + 1;
-	pgaio_ov_segments =
-		MemoryContextAlloc(TopMemoryContext,
-						   mul_size(sizeof(FILE_SEGMENT_ELEMENT),
-									mul_size(pgaio_ov_segments_per_io,
-											 io_max_concurrency)));
-}
-
 static inline PgAioOverlapped *
 pgaio_ov_slot(PgAioHandle *ioh)
 {
 	return &pgaio_ov_slots[pgaio_io_get_id(ioh)];
-}
-
-static inline FILE_SEGMENT_ELEMENT *
-pgaio_ov_segments_for_io(PgAioHandle *ioh)
-{
-	int			local_id = pgaio_io_get_id(ioh) - pgaio_my_backend->io_handle_off;
-
-	Assert(ioh->owner_procno == MyProcNumber);
-	Assert(local_id >= 0 && local_id < io_max_concurrency);
-
-	return &pgaio_ov_segments[local_id * pgaio_ov_segments_per_io];
 }
 
 /*
@@ -264,12 +230,9 @@ pgaio_ov_result(OVERLAPPED *overlapped)
 static BOOL
 pgaio_ov_start_io(PgAioHandle *ioh, OVERLAPPED *overlapped)
 {
-	struct iovec *iov = &pgaio_ctl->iovecs[ioh->iovec_off];
-	FILE_SEGMENT_ELEMENT *segments;
 	HANDLE		h;
 	uint64		offset;
 	int			iovcnt;
-	DWORD		size;
 	bool		is_read;
 
 	switch (ioh->op)
@@ -300,8 +263,24 @@ pgaio_ov_start_io(PgAioHandle *ioh, OVERLAPPED *overlapped)
 	overlapped->Offset = (DWORD) offset;
 	overlapped->OffsetHigh = (DWORD) (offset >> 32);
 
-	if (iovcnt == 1)
+	if (ioh->vec_format == PGAIO_VEC_FILE_SEGMENTS)
 	{
+		/*
+		 * Direct I/O: md.c built the NULL-terminated page list in shared
+		 * memory, ready to use.  iovcnt counts pages.
+		 */
+		FILE_SEGMENT_ELEMENT *segments = pgaio_io_file_segments(ioh);
+		DWORD		size = (DWORD) iovcnt * PG_WIN32_FILE_SEGMENT_SIZE;
+
+		if (is_read)
+			return ReadFileScatter(h, segments, size, NULL, overlapped);
+		else
+			return WriteFileGather(h, segments, size, NULL, overlapped);
+	}
+	else if (iovcnt == 1)
+	{
+		struct iovec *iov = pgaio_io_iovecs(ioh);
+
 		if (is_read)
 			return ReadFile(h, iov->iov_base, iov->iov_len, NULL, overlapped);
 		else
@@ -309,33 +288,21 @@ pgaio_ov_start_io(PgAioHandle *ioh, OVERLAPPED *overlapped)
 	}
 
 	/*
-	 * Scatter/gather requires a handle opened with FILE_FLAG_NO_BUFFERING
-	 * (PG_O_DIRECT).  Multi-iovec I/O on buffered handles is executed
-	 * synchronously instead; see pgaio_ov_needs_synchronous_execution().
+	 * Windows has no vectored I/O for buffered handles.  Multi-iovec I/O
+	 * that isn't a page list is executed synchronously instead (see
+	 * pgaio_ov_needs_synchronous_execution()), so we shouldn't get here.
 	 */
-	segments = pgaio_ov_segments_for_io(ioh);
-	size = pg_win32_iovec_to_file_segments(segments,
-										   pgaio_ov_segments_per_io,
-										   iov,
-										   iovcnt);
-	if (size == 0)
-	{
-		SetLastError(ERROR_INVALID_PARAMETER);
-		return FALSE;
-	}
-
-	if (is_read)
-		return ReadFileScatter(h, segments, size, NULL, overlapped);
-	else
-		return WriteFileGather(h, segments, size, NULL, overlapped);
+	SetLastError(ERROR_INVALID_PARAMETER);
+	return FALSE;
 }
 
 /*
- * Windows has no scatter/gather for buffered handles.  StartReadBuffers()
- * avoids building multi-iovec reads in that case, but other callers (for
- * example test_aio's read_rel_block_ll()) might not, so run those
- * synchronously.  pg_preadv() then emulates them with one pg_pread() per
- * iovec, as on any platform without preadv().
+ * Windows has no scatter/gather for buffered handles, and with direct I/O
+ * md.c builds page lists.  StartReadBuffers() avoids building multi-iovec
+ * reads for buffered handles, but other callers (for example test_aio's
+ * read_rel_block_ll()) might not, so run any multi-iovec I/O that isn't a
+ * page list synchronously.  pg_preadv() then emulates it with one
+ * pg_pread() per iovec, as on any platform without preadv().
  */
 static bool
 pgaio_ov_needs_synchronous_execution(PgAioHandle *ioh)
@@ -354,7 +321,7 @@ pgaio_ov_needs_synchronous_execution(PgAioHandle *ioh)
 			return false;
 	}
 
-	return iovcnt > 1 && pg_iov_emulated(io_direct_flags & IO_DIRECT_DATA);
+	return iovcnt > 1 && ioh->vec_format == PGAIO_VEC_IOVEC;
 }
 
 static int

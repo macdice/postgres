@@ -587,10 +587,12 @@ struct iovec;
 /* in port/win32pread.c */
 extern ssize_t pg_pread(int fd, void *buf, size_t size, pgoff_t offset);
 extern ssize_t pg_win32_direct_preadv(int fd, const struct iovec *iovec, int iovcnt, pgoff_t offset);
+extern ssize_t pg_win32_pread_file_segments(int fd, FILE_SEGMENT_ELEMENT * segments, DWORD size, pgoff_t offset);
 
 /* in port/win32pwrite.c */
 extern ssize_t pg_pwrite(int fd, const void *buf, size_t size, pgoff_t offset);
 extern ssize_t pg_win32_direct_pwritev(int fd, const struct iovec *iovec, int iovcnt, pgoff_t offset);
+extern ssize_t pg_win32_pwrite_file_segments(int fd, FILE_SEGMENT_ELEMENT * segments, DWORD size, pgoff_t offset);
 
 /*
  * This should in theory be GetSystemInfo()'s dwPageSize, but it's

@@ -1115,7 +1115,7 @@ inj_io_short_read_hook(const char *name, const void *private_data, void *arg)
 
 	if (inj_io_short_read_matches(ioh))
 	{
-		struct iovec *iov = &pgaio_ctl->iovecs[ioh->iovec_off];
+		struct iovec *iov = NULL;
 		int32		old_result = ioh->result;
 		int32		new_result = inj_io_error_state->short_read_result;
 		int32		processed = 0;
@@ -1135,7 +1135,27 @@ inj_io_short_read_hook(const char *name, const void *private_data, void *arg)
 		 * To avoid that, iterate through the IOV and zero out the "failed"
 		 * portion of the IO.
 		 */
-		for (int i = 0; i < ioh->op_data.read.iov_length; i++)
+#ifdef WIN32
+		if (ioh->vec_format == PGAIO_VEC_FILE_SEGMENTS)
+		{
+			FILE_SEGMENT_ELEMENT *segs = pgaio_io_file_segments(ioh);
+
+			/* iov_length counts pages */
+			for (int i = 0; i < ioh->op_data.read.iov_length; i++)
+			{
+				char	   *page = segs[i].Buffer;
+				int32		start = (int32) i * PG_WIN32_FILE_SEGMENT_SIZE;
+				int32		ok_part = Max(0, Min(PG_WIN32_FILE_SEGMENT_SIZE,
+												 new_result - start));
+
+				memset(page + ok_part, 0, PG_WIN32_FILE_SEGMENT_SIZE - ok_part);
+			}
+		}
+		else
+#endif
+			iov = pgaio_io_iovecs(ioh);
+
+		for (int i = 0; iov && i < ioh->op_data.read.iov_length; i++)
 		{
 			if (processed + iov[i].iov_len <= new_result)
 				processed += iov[i].iov_len;

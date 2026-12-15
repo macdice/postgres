@@ -129,6 +129,12 @@ struct PgAioHandle
 	 */
 	uint8		handle_data_len;
 
+	/*
+	 * PgAioVecFormat of the vector in this handle's slice of
+	 * PgAioCtl->iovecs, and therefore the unit of op_data's iov_length.
+	 */
+	uint8		vec_format;
+
 	/* XXX: could be optimized out with some pointer math */
 	int32		owner_procno;
 
@@ -228,6 +234,48 @@ typedef struct PgAioBackend
 } PgAioBackend;
 
 
+/*
+ * Formats for a handle's I/O vector.  The code that builds the vector records
+ * the format in PgAioHandle->vec_format, and the I/O method (or the
+ * synchronous fallback) checks it, rather than inferring it from the
+ * platform or configuration.  That leaves room for I/O methods and targets
+ * that want different formats.
+ */
+typedef enum PgAioVecFormat
+{
+	/* struct iovec; iov_length counts iovecs */
+	PGAIO_VEC_IOVEC = 0,
+
+	/*
+	 * Windows FILE_SEGMENT_ELEMENT page list, NULL-terminated, for
+	 * ReadFileScatter()/WriteFileGather() with direct I/O; iov_length counts
+	 * pages
+	 */
+	PGAIO_VEC_FILE_SEGMENTS,
+} PgAioVecFormat;
+
+/*
+ * Element of the shared array that holds each handle's I/O vector.
+ *
+ * A handle's slice of the array is a flat array of whichever member type
+ * its vec_format says.  Two FILE_SEGMENT_ELEMENTs occupy the same space as
+ * one iovec on 64-bit systems, so a page list doesn't make the array sparse.
+ * Windows' socket vector types (WSABUF, RIO_BUF) are also 16 bytes and could
+ * be added the same way.  Use pgaio_io_iovecs() or pgaio_io_file_segments()
+ * to access a handle's slice.
+ */
+typedef union PgAioVec
+{
+	struct iovec iov;
+#ifdef WIN32
+	FILE_SEGMENT_ELEMENT seg[sizeof(struct iovec) / sizeof(FILE_SEGMENT_ELEMENT)];
+#endif
+} PgAioVec;
+
+#ifdef WIN32
+#define PGAIO_SEGMENTS_PER_VEC lengthof(((PgAioVec *) 0)->seg)
+#endif
+
 typedef struct PgAioCtl
 {
 	int			backend_state_count;
@@ -239,7 +287,8 @@ typedef struct PgAioCtl
 	 * individual IOs to be configurable with PGC_POSTMASTER GUC.
 	 */
 	uint32		iovec_count;
-	struct iovec *iovecs;
+	PgAioVec   *iovecs;
+	uint32		vecs_per_handle;	/* size of each handle's slice */
 
 	/*
 	 * For, e.g., an IO covering multiple buffers in shared / temp buffers, we
@@ -417,6 +466,24 @@ extern PGDLLIMPORT const IoMethodOps pgaio_overlapped_ops;
 
 extern PGDLLIMPORT const IoMethodOps *pgaio_method_ops;
 extern PGDLLIMPORT PgAioCtl *pgaio_ctl;
+
+/* A handle's slice of the shared vector array, as iovecs. */
+static inline struct iovec *
+pgaio_io_iovecs(PgAioHandle *ioh)
+{
+	Assert(ioh->vec_format == PGAIO_VEC_IOVEC);
+	return &pgaio_ctl->iovecs[ioh->iovec_off].iov;
+}
+
+#ifdef WIN32
+/* A handle's slice of the shared vector array, as file segments. */
+static inline FILE_SEGMENT_ELEMENT *
+pgaio_io_file_segments(PgAioHandle *ioh)
+{
+	Assert(ioh->vec_format == PGAIO_VEC_FILE_SEGMENTS);
+	return (FILE_SEGMENT_ELEMENT *) &pgaio_ctl->iovecs[ioh->iovec_off];
+}
+#endif
 extern PGDLLIMPORT PgAioBackend *pgaio_my_backend;
 
 
