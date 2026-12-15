@@ -19,6 +19,12 @@
  *     APC, which runs whether or not the thread is in an alertable wait),
  *     and then sets the event.
  *
+ * A consequence of 2 is that the issuing thread sees Internal and InternalHigh
+ * in program order, so the submitter (which almost always ends up completing
+ * its own I/Os) can detect completion with plain memory reads and claim it
+ * with an uncontended compare-and-swap, without any system call.  Other
+ * backends confirm with a zero-timeout wait on the event first.
+ *
  * Since PostgreSQL maps shared memory at the same address in every process,
  * the OVERLAPPED object is visible to every backend, and since the event is
  * inherited, any backend can wait for it.  Therefore any backend can wait
@@ -406,12 +412,18 @@ pgaio_ov_try_complete(PgAioHandle *ioh, uint64 ref_generation)
 		return false;
 
 	/*
-	 * The kernel sets the event after writing both Internal and InternalHigh,
-	 * so a successful wait guarantees that we see the byte count too, not
-	 * just the status.  (A plain read of Internal could in theory see the
-	 * status before the byte count.)
+	 * If we issued it, the kernel wrote Internal and InternalHigh from a
+	 * special kernel APC running on this thread, so they are visible to us in
+	 * program order: the fast path needs no system call and no barrier beyond
+	 * the compiler barrier implied by the volatile read above.
+	 *
+	 * Other backends can't rely on the order in which those two members
+	 * become visible.  The kernel sets the event after writing both, so a
+	 * successful zero-timeout wait guarantees that we see the byte count too,
+	 * not just the status.
 	 */
-	if (WaitForSingleObject(slot->s.event, 0) != WAIT_OBJECT_0)
+	if (ioh->owner_procno != MyProcNumber &&
+		WaitForSingleObject(slot->s.event, 0) != WAIT_OBJECT_0)
 		return false;
 
 	if (!pg_atomic_compare_exchange_u64(&slot->s.claim,
@@ -427,9 +439,9 @@ pgaio_ov_try_complete(PgAioHandle *ioh, uint64 ref_generation)
 }
 
 /*
- * Complete any of this backend's own I/Os that have finished.  This is
- * cheap when nothing has finished (no system calls), and lets one wait free
- * up many handles.
+ * Complete any of this backend's own I/Os that have finished.  This makes no
+ * system calls (see pgaio_ov_try_complete()), and lets one wait free up many
+ * handles.
  */
 static void
 pgaio_ov_reap_own(void)
