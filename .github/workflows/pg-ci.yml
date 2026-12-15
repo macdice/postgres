@@ -890,6 +890,9 @@ jobs:
       PG_TEST_USE_UNIX_SOCKETS: 1
       TAR: "c:/windows/system32/tar.exe"
 
+      # Test native AIO.  Buffered I/O, so no scatter/gather.
+      PG_TEST_SERVER_POSTGRES_OPTS: io_method=overlapped
+
       MESON_FEATURES: >-
         -Dauto_features=disabled
         -Dcpp_args=/std:c++20
@@ -1093,6 +1096,12 @@ jobs:
       TAR: "c:/windows/system32/tar.exe"
 
       MSYS: winjitdebug
+
+      # Test native AIO with direct I/O, which uses ReadFileScatter() with
+      # page lists built directly in shared memory.
+      PG_TEST_SERVER_POSTGRES_OPTS: >-
+        io_method=overlapped
+        debug_io_direct=data
 
       # Keep -Dnls explicitly disabled, as the number of files it creates
       # causes a noticeable slowdown.
