@@ -63,7 +63,7 @@ pg_pwrite(int fd, const void *buf, size_t size, pgoff_t offset)
 	{
 #ifndef FRONTEND
 		if (GetLastError() == ERROR_IO_PENDING &&
-			GetOverlappedResult(overlapped.hEvent,
+			GetOverlappedResult(handle,
 								&overlapped,
 								&result,
 								TRUE))
@@ -83,7 +83,7 @@ pg_pwrite(int fd, const void *buf, size_t size, pgoff_t offset)
  * See pg_iovec.h for general emulation.
  */
 ssize_t
-pg_win32_direct_pwritev(int fd, struct iovec *iov, int iovcnt, pgoff_t offset)
+pg_win32_direct_pwritev(int fd, const struct iovec *iov, int iovcnt, pgoff_t offset)
 {
 	FILE_SEGMENT_ELEMENT segments[PG_WIN32_FILE_SEGMENTS_MAX];
 	OVERLAPPED	overlapped = {0};
@@ -106,15 +106,27 @@ pg_win32_direct_pwritev(int fd, struct iovec *iov, int iovcnt, pgoff_t offset)
 		return -1;
 	}
 
-	if (!WriteFileGather(handle, segments, size, &result, &overlapped))
-	{
-		if (GetLastError() == ERROR_IO_PENDING &&
-			GetOverlappedResult(overlapped.hEvent,
-								&overlapped,
-								&result,
-								TRUE))
-			return result;
+	overlapped.Offset = (DWORD) offset;
+	overlapped.OffsetHigh = (DWORD) (offset >> 32);
 
+	/* If not synchronously written to kernel cache, we may need to wait. */
+	if (unlikely(!(overlapped.hEvent = completion_event())))
+		return -1;
+
+	/*
+	 * The fourth argument is reserved and must be NULL, so the number of bytes
+	 * transferred always comes from GetOverlappedResult(), whether or not the
+	 * I/O completed immediately.
+	 */
+	if (!WriteFileGather(handle, segments, size, NULL, &overlapped) &&
+		GetLastError() != ERROR_IO_PENDING)
+	{
+		_dosmaperr(GetLastError());
+		return -1;
+	}
+
+	if (!GetOverlappedResult(handle, &overlapped, &result, TRUE))
+	{
 		_dosmaperr(GetLastError());
 		return -1;
 	}

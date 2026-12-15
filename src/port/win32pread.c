@@ -63,7 +63,7 @@ pg_pread(int fd, void *buf, size_t size, pgoff_t offset)
 	{
 #ifndef FRONTEND
 		if (GetLastError() == ERROR_IO_PENDING &&
-			GetOverlappedResult(overlapped.hEvent,
+			GetOverlappedResult(handle,
 								&overlapped,
 								&result,
 								TRUE))
@@ -86,7 +86,7 @@ pg_pread(int fd, void *buf, size_t size, pgoff_t offset)
  * See pg_iovec.h for general emulation.
  */
 ssize_t
-pg_win32_direct_preadv(int fd, struct iovec *iov, int iovcnt, pgoff_t offset)
+pg_win32_direct_preadv(int fd, const struct iovec *iov, int iovcnt, pgoff_t offset)
 {
 	FILE_SEGMENT_ELEMENT segments[PG_WIN32_FILE_SEGMENTS_MAX];
 	OVERLAPPED	overlapped = {0};
@@ -109,22 +109,31 @@ pg_win32_direct_preadv(int fd, struct iovec *iov, int iovcnt, pgoff_t offset)
 		return -1;
 	}
 
+	overlapped.Offset = (DWORD) offset;
+	overlapped.OffsetHigh = (DWORD) (offset >> 32);
+
 	/* If not synchronously handled from cache, we may need to wait. */
 	if (unlikely(!(overlapped.hEvent = completion_event())))
 		return -1;
 
-	if (!ReadFileScatter(handle, segments, size, &result, &overlapped))
+	/*
+	 * The fourth argument is reserved and must be NULL, so the number of bytes
+	 * transferred always comes from GetOverlappedResult(), whether or not the
+	 * I/O completed immediately.
+	 */
+	if (!ReadFileScatter(handle, segments, size, NULL, &overlapped) &&
+		GetLastError() != ERROR_IO_PENDING)
 	{
-		if (GetLastError() == ERROR_IO_PENDING &&
-			GetOverlappedResult(overlapped.hEvent,
-								&overlapped,
-								&result,
-								TRUE))
-			return result;
-
 		if (GetLastError() == ERROR_HANDLE_EOF)
 			return 0;
+		_dosmaperr(GetLastError());
+		return -1;
+	}
 
+	if (!GetOverlappedResult(handle, &overlapped, &result, TRUE))
+	{
+		if (GetLastError() == ERROR_HANDLE_EOF)
+			return 0;
 		_dosmaperr(GetLastError());
 		return -1;
 	}
