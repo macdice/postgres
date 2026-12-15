@@ -4,9 +4,16 @@
  *    AIO - perform AIO using Windows overlapped I/O, with shared OVERLAPPED
  *
  * Each PgAioHandle has a corresponding OVERLAPPED object in shared memory,
- * and an event object that was created by the postmaster with the
- * inheritable flag set, so that its HANDLE value is valid in every backend.
- * File handles are never associated with an I/O completion port.
+ * and a named event object created by the postmaster.  File handles are never
+ * associated with an I/O completion port.
+ *
+ * The postmaster keeps all the events open for its lifetime, but doesn't let
+ * child processes inherit them, because the number of events is proportional
+ * to the number of backends, so the total number of handle table entries
+ * across all processes would grow quadratically.  Instead, each backend opens
+ * the events for its own handles at startup, and opens other backends' events
+ * by name the first time it has to wait for one of their I/Os, which is
+ * uncommon since submitters usually complete their own I/Os.
  *
  * The design relies on the following behavior of the Windows I/O manager for
  * overlapped I/O on a handle that is not associated with a completion port:
@@ -26,8 +33,8 @@
  * backends confirm with a zero-timeout wait on the event first.
  *
  * Since PostgreSQL maps shared memory at the same address in every process,
- * the OVERLAPPED object is visible to every backend, and since the event is
- * inherited, any backend can wait for it.  Therefore any backend can wait
+ * the OVERLAPPED object is visible to every backend, and since the event can
+ * be opened by name, any backend can wait for it.  Therefore any backend can wait
  * for any I/O and process its completion, without asking the issuing backend
  * for help.  There is no completion "queue": completions are claimed one at
  * a time by whichever backend gets there first, using a compare-and-swap on
@@ -84,11 +91,12 @@ typedef union PgAioOverlapped
 {
 	struct
 	{
-		/* Written by the kernel in the issuing backend's address space. */
+		/*
+		 * Written by the kernel in the issuing backend's address space.
+		 * hEvent holds the issuing backend's own handle for the event, which
+		 * is meaningless in other processes.
+		 */
 		OVERLAPPED	overlapped;
-
-		/* Inherited from the postmaster, so valid in all backends. */
-		HANDLE		event;
 
 		/* See above. */
 		pg_atomic_uint64 claim;
@@ -102,6 +110,7 @@ StaticAssertDecl(sizeof(((PgAioOverlapped *) 0)->s) <= PG_CACHE_LINE_SIZE,
 /* Entry points for IoMethodOps. */
 static void pgaio_ov_shmem_request(void *arg);
 static void pgaio_ov_shmem_init(void *arg);
+static void pgaio_ov_init_backend(void);
 static int	pgaio_ov_submit(uint16 num_staged_ios, PgAioHandle **staged_ios);
 static void pgaio_ov_wait_one(PgAioHandle *ioh, uint64 ref_generation);
 
@@ -111,6 +120,7 @@ const IoMethodOps pgaio_overlapped_ops = {
 
 	.shmem_callbacks.request_fn = pgaio_ov_shmem_request,
 	.shmem_callbacks.init_fn = pgaio_ov_shmem_init,
+	.init_backend = pgaio_ov_init_backend,
 
 	.submit = pgaio_ov_submit,
 	.wait_one = pgaio_ov_wait_one,
@@ -120,11 +130,20 @@ const IoMethodOps pgaio_overlapped_ops = {
 static PgAioOverlapped *pgaio_ov_slots;
 
 /*
- * Events created by the postmaster.  Remembered across crash-restart cycles
- * so that we don't leak handles when shared memory is reinitialized.
+ * Events created by the postmaster.  The postmaster holds them open so that
+ * the named objects exist for its whole lifetime, and remembers them across
+ * crash-restart cycles.
  */
 static HANDLE *pgaio_ov_postmaster_events;
 static uint32 pgaio_ov_postmaster_nevents;
+
+/*
+ * This backend's handles for events, indexed by pgaio_io_get_id(), or NULL if
+ * not opened yet.  Our own handles' events are opened at startup with the
+ * access needed for use in OVERLAPPED.hEvent.  Others are opened on demand,
+ * for waiting only.
+ */
+static HANDLE *pgaio_ov_events;
 
 
 static uint32
@@ -132,6 +151,20 @@ pgaio_ov_nhandles(void)
 {
 	/* Must match AioProcs() * io_max_concurrency in aio_init.c. */
 	return (MaxBackends + NUM_AUXILIARY_PROCS) * io_max_concurrency;
+}
+
+/*
+ * Name of the event for a given handle.  Event names are unique to this
+ * postmaster.  Like the shared memory segment, they live in the session's
+ * default namespace.
+ */
+static void
+pgaio_ov_event_name(char *name, size_t size, uint32 id)
+{
+	/* A standalone backend has no postmaster. */
+	int			pid = PostmasterPid != 0 ? PostmasterPid : MyProcPid;
+
+	snprintf(name, size, "PostgreSQL.aio.%d.%u", pid, id);
 }
 
 static void
@@ -153,31 +186,32 @@ pgaio_ov_shmem_init(void *arg)
 	Assert(nhandles == pgaio_ctl->io_handle_count);
 
 	/*
-	 * Create the events.  This happens in the postmaster (or a standalone
-	 * backend), before any child process is created, so all children inherit
-	 * them with the same HANDLE values.  After a crash-restart, shared memory
-	 * is initialized again but we reuse the same events.
+	 * Create the named events.  This happens in the postmaster (or a
+	 * standalone backend).  After a crash-restart, shared memory is
+	 * initialized again but we keep the same events.
 	 */
 	if (pgaio_ov_postmaster_events == NULL)
 	{
-		SECURITY_ATTRIBUTES sa = {
-			.nLength = sizeof(sa),
-			.lpSecurityDescriptor = NULL,
-			.bInheritHandle = TRUE,
-		};
-
 		pgaio_ov_postmaster_events =
-			MemoryContextAlloc(TopMemoryContext, sizeof(HANDLE) * nhandles);
+			MemoryContextAllocZero(TopMemoryContext, sizeof(HANDLE) * nhandles);
 
 		for (uint32 i = 0; i < nhandles; i++)
 		{
-			/* Manual reset, so that all waiters see it. */
-			pgaio_ov_postmaster_events[i] = CreateEvent(&sa, TRUE, FALSE, NULL);
+			char		name[64];
+
+			pgaio_ov_event_name(name, sizeof(name), i);
+
+			/* Manual reset, so that all waiters see it.  Not inheritable. */
+			pgaio_ov_postmaster_events[i] = CreateEventA(NULL, TRUE, FALSE, name);
 			if (pgaio_ov_postmaster_events[i] == NULL)
 			{
 				_dosmaperr(GetLastError());
-				elog(FATAL, "could not create event for asynchronous I/O: %m");
+				elog(FATAL, "could not create event \"%s\" for asynchronous I/O: %m",
+					 name);
 			}
+			if (GetLastError() == ERROR_ALREADY_EXISTS)
+				elog(FATAL, "event \"%s\" for asynchronous I/O already exists",
+					 name);
 		}
 		pgaio_ov_postmaster_nevents = nhandles;
 	}
@@ -188,9 +222,108 @@ pgaio_ov_shmem_init(void *arg)
 		PgAioOverlapped *slot = &pgaio_ov_slots[i];
 
 		memset(slot, 0, sizeof(*slot));
-		slot->s.event = pgaio_ov_postmaster_events[i];
 		pg_atomic_init_u64(&slot->s.claim, PGAIO_OV_SUBMITTING);
 	}
+}
+
+static HANDLE
+pgaio_ov_open_event(uint32 id, DWORD access, int elevel)
+{
+	char		name[64];
+	HANDLE		event;
+
+	pgaio_ov_event_name(name, sizeof(name), id);
+	event = OpenEventA(access, FALSE, name);
+	if (event == NULL && elevel > 0)
+	{
+		_dosmaperr(GetLastError());
+		elog(elevel, "could not open event \"%s\" for asynchronous I/O: %m",
+			 name);
+	}
+
+	return event;
+}
+
+static void
+pgaio_ov_init_backend(void)
+{
+	uint32		nhandles = pgaio_ov_nhandles();
+
+	/*
+	 * A HANDLE per I/O handle in the cluster.  Most stay NULL, since we only
+	 * open other backends' events when we need to wait for them.
+	 */
+	pgaio_ov_events = MemoryContextAllocZero(TopMemoryContext,
+											 mul_size(sizeof(HANDLE), nhandles));
+
+	/*
+	 * Open our own handles' events now, since we need them in a critical
+	 * section when submitting.  The kernel requires EVENT_MODIFY_STATE for
+	 * an event in OVERLAPPED.hEvent.
+	 */
+	for (int i = 0; i < io_max_concurrency; i++)
+	{
+		uint32		id = pgaio_my_backend->io_handle_off + i;
+
+		pgaio_ov_events[id] =
+			pgaio_ov_open_event(id, SYNCHRONIZE | EVENT_MODIFY_STATE, FATAL);
+	}
+}
+
+/*
+ * Close all cached handles for other backends' events, keeping our own.
+ * Like fd.c's ReleaseLruFile(), this lets us recover from running out of
+ * handles (or the kernel memory behind them) without touching anything that
+ * isn't just a cache.
+ */
+static void
+pgaio_ov_release_other_events(void)
+{
+	uint32		nhandles = pgaio_ov_nhandles();
+	uint32		mine_begin = pgaio_my_backend->io_handle_off;
+	uint32		mine_end = mine_begin + io_max_concurrency;
+
+	for (uint32 id = 0; id < nhandles; id++)
+	{
+		if (id >= mine_begin && id < mine_end)
+			continue;
+		if (pgaio_ov_events[id] != NULL)
+		{
+			CloseHandle(pgaio_ov_events[id]);
+			pgaio_ov_events[id] = NULL;
+		}
+	}
+}
+
+/*
+ * Get this backend's handle for an I/O handle's event, opening it if
+ * necessary.  If that fails, we close our cached handles for other backends'
+ * events and try once more, then raise ERROR.  So this must not be called in
+ * a critical section for another backend's I/O.  (For our own I/Os it can't
+ * fail.)
+ */
+static HANDLE
+pgaio_ov_event(PgAioHandle *ioh)
+{
+	uint32		id = pgaio_io_get_id(ioh);
+
+	if (unlikely(pgaio_ov_events[id] == NULL))
+	{
+		HANDLE		event;
+
+		Assert(ioh->owner_procno != MyProcNumber);
+		Assert(CritSectionCount == 0);
+
+		event = pgaio_ov_open_event(id, SYNCHRONIZE, 0);
+		if (event == NULL)
+		{
+			pgaio_ov_release_other_events();
+			event = pgaio_ov_open_event(id, SYNCHRONIZE, ERROR);
+		}
+		pgaio_ov_events[id] = event;
+	}
+
+	return pgaio_ov_events[id];
 }
 
 static inline PgAioOverlapped *
@@ -317,7 +450,7 @@ pgaio_ov_submit(uint16 num_staged_ios, PgAioHandle **staged_ios)
 		pgaio_io_prepare_submit(ioh);
 
 		memset(overlapped, 0, sizeof(*overlapped));
-		overlapped->hEvent = slot->s.event;
+		overlapped->hEvent = pgaio_ov_event(ioh);	/* ours, already open */
 
 		if (pgaio_ov_start_io(ioh, overlapped))
 		{
@@ -358,7 +491,8 @@ pgaio_ov_submit(uint16 num_staged_ios, PgAioHandle **staged_ios)
 /*
  * If the I/O identified by ref_generation has finished in the kernel and
  * nobody else has claimed it, claim it and run its completion callbacks.
- * Returns true if this backend completed it.
+ * Returns true if this backend completed it.  The caller must already have
+ * opened the event with pgaio_ov_event() if it belongs to another backend.
  */
 static bool
 pgaio_ov_try_complete(PgAioHandle *ioh, uint64 ref_generation)
@@ -388,7 +522,7 @@ pgaio_ov_try_complete(PgAioHandle *ioh, uint64 ref_generation)
 	 * not just the status.
 	 */
 	if (ioh->owner_procno != MyProcNumber &&
-		WaitForSingleObject(slot->s.event, 0) != WAIT_OBJECT_0)
+		WaitForSingleObject(pgaio_ov_events[pgaio_io_get_id(ioh)], 0) != WAIT_OBJECT_0)
 		return false;
 
 	if (!pg_atomic_compare_exchange_u64(&slot->s.claim,
@@ -427,9 +561,16 @@ pgaio_ov_wait_one(PgAioHandle *ioh, uint64 ref_generation)
 {
 	PgAioOverlapped *slot = pgaio_ov_slot(ioh);
 	PgAioHandleState state;
+	HANDLE		event;
 
 	if (ioh->owner_procno == MyProcNumber)
 		pgaio_ov_reap_own();
+
+	/*
+	 * Open the event if we haven't waited for this handle before.  Do this
+	 * before touching the CV, since it can raise an error.
+	 */
+	event = pgaio_ov_event(ioh);
 
 	ConditionVariablePrepareToSleep(&ioh->cv);
 	while (!pgaio_io_was_recycled(ioh, ref_generation, &state) &&
@@ -446,7 +587,7 @@ pgaio_ov_wait_one(PgAioHandle *ioh, uint64 ref_generation)
 			if (pgaio_ov_try_complete(ioh, ref_generation))
 				break;
 			pgstat_report_wait_start(WAIT_EVENT_AIO_IO_COMPLETION);
-			WaitForSingleObject(slot->s.event, INFINITE);
+			WaitForSingleObject(event, INFINITE);
 			pgstat_report_wait_end();
 			if (pgaio_ov_try_complete(ioh, ref_generation))
 				break;
