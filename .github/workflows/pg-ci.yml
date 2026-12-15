@@ -916,6 +916,21 @@ jobs:
               Write-Host "AntivirusEnabled: $($status.AntivirusEnabled)"
           }
 
+      # Move TEMP and TMP to C:, because it's faster.  Set up permissions
+      # because tests that put tablespaces there reference it (like "Grant
+      # workspace ACL to runner user" below).
+      - &windows_temp_step
+        name: Move TEMP and TMP to RUNNER_TEMP
+        shell: pwsh
+        run: |
+          $tmp = Join-Path $env:RUNNER_TEMP 'tmp'
+          New-Item -ItemType Directory -Force -Path $tmp | Out-Null
+          icacls "$tmp" /grant "${env:USERNAME}:(OI)(CI)F" /Q | Out-Null
+          Add-Content $env:GITHUB_ENV "TEMP=$tmp"
+          Add-Content $env:GITHUB_ENV "TMP=$tmp"
+          Write-Host "TEMP and TMP were: $env:TEMP, $env:TMP"
+          Write-Host "TEMP and TMP will be: $tmp"
+
       - *checkout_step
 
       - name: Sysinfo
@@ -1109,6 +1124,7 @@ jobs:
 
     steps:
       - *windows_disable_defender_step
+      - *windows_temp_step
       - *window_setup_hosts_step
       - *checkout_step
 
