@@ -8,6 +8,7 @@ backend_sources += files(
   'aio_io.c',
   'aio_target.c',
   'method_io_uring.c',
+  'method_overlapped.c',
   'method_sync.c',
   'method_worker.c',
   'read_stream.c',

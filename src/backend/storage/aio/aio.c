@@ -67,6 +67,9 @@ const struct config_enum_entry io_method_options[] = {
 #ifdef IOMETHOD_IO_URING_ENABLED
 	{"io_uring", IOMETHOD_IO_URING, false},
 #endif
+#ifdef IOMETHOD_OVERLAPPED_ENABLED
+	{"overlapped", IOMETHOD_OVERLAPPED, false},
+#endif
 	{NULL, 0, false}
 };
 
@@ -86,6 +89,9 @@ static const IoMethodOps *const pgaio_method_ops_table[] = {
 	[IOMETHOD_WORKER] = &pgaio_worker_ops,
 #ifdef IOMETHOD_IO_URING_ENABLED
 	[IOMETHOD_IO_URING] = &pgaio_uring_ops,
+#endif
+#ifdef IOMETHOD_OVERLAPPED_ENABLED
+	[IOMETHOD_OVERLAPPED] = &pgaio_overlapped_ops,
 #endif
 };
 

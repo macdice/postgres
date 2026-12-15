@@ -35,6 +35,7 @@ sub supported_io_methods()
 	my @io_methods = ('worker');
 
 	push(@io_methods, "io_uring") if have_io_uring();
+	push(@io_methods, "overlapped") if have_io_method('overlapped');
 
 	# Return sync last, as it will least commonly fail
 	push(@io_methods, "sync");
@@ -76,7 +77,23 @@ Return if io_uring is supported
 
 sub have_io_uring
 {
-	# To detect if io_uring is supported, we look at the error message for
+	return have_io_method('io_uring');
+}
+
+
+=pod
+
+=item TestAio::have_io_method()
+
+Return if the given io_method is supported
+
+=cut
+
+sub have_io_method
+{
+	my $method = shift;
+
+	# To detect if an io_method is supported, we look at the error message for
 	# assigning an invalid value to an enum GUC, which lists all the valid
 	# options. We need to use -C to deal with running as administrator on
 	# windows, the superuser check is omitted if -C is used.
@@ -87,7 +104,7 @@ sub have_io_uring
 	my $methods = $1;
 	note "supported io_method values are: $methods";
 
-	return ($methods =~ m/io_uring/) ? 1 : 0;
+	return ($methods =~ m/\b$method\b/) ? 1 : 0;
 }
 
 1;
