@@ -509,6 +509,13 @@ extern int	pgkill(int pid, int sig);
 
 /* In backend/port/win32/socket.c */
 #ifndef FRONTEND
+/*
+ * These function-like macros would also rewrite unrelated C++ identifiers,
+ * e.g. std::bind() in <functional> or methods named send(), so they are not
+ * defined for C++ code (such as the LLVM JIT provider), which doesn't use
+ * the socket API.
+ */
+#ifndef __cplusplus
 #define socket(af, type, protocol) pgwin32_socket(af, type, protocol)
 #define bind(s, addr, addrlen) pgwin32_bind(s, addr, addrlen)
 #define listen(s, backlog) pgwin32_listen(s, backlog)
@@ -517,6 +524,7 @@ extern int	pgkill(int pid, int sig);
 #define select(n, r, w, e, timeout) pgwin32_select(n, r, w, e, timeout)
 #define recv(s, buf, len, flags) pgwin32_recv(s, buf, len, flags)
 #define send(s, buf, len, flags) pgwin32_send(s, buf, len, flags)
+#endif
 
 extern SOCKET pgwin32_socket(int af, int type, int protocol);
 extern int	pgwin32_bind(SOCKET s, struct sockaddr *addr, int addrlen);
