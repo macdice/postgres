@@ -24,6 +24,10 @@ extern "C"
 #include "postgres.h"
 }
 
+#ifdef kill
+#undef kill
+#endif
+
 #include "jit/llvmjit.h"
 
 extern "C"

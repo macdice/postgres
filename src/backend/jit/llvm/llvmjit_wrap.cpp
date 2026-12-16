@@ -16,6 +16,10 @@ extern "C"
 #include "postgres.h"
 }
 
+#ifdef kill
+#undef kill
+#endif
+
 #include <llvm-c/Core.h>
 #include <llvm/IR/Function.h>
 
