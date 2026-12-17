@@ -1,0 +1,235 @@
+#!/usr/bin/env python3
+#
+# Install the parts of an official LLVM release for Windows (MSVC) that are
+# needed to build the LLVM JIT provider, and generate an llvm-config wrapper
+# and a meson native file to use it.
+#
+# The official clang+llvm-*-x86_64-pc-windows-msvc archives contain static
+# LLVM libraries, llvm-config.exe and clang.exe, but llvm-config's output
+# isn't usable as-is:
+#
+# - --system-libs refers to zlib and zstd libraries by the names (and, for
+#   zstd, the absolute path) they had on the machine LLVM was built on, and to
+#   libxml2, which is only needed by the WindowsManifest component.  We
+#   replace the former with static libraries built by vcpkg and drop the
+#   latter.
+#
+# - --cppflags/--cxxflags contain -DUNICODE -D_UNICODE, which would switch
+#   the Windows API macros used by PostgreSQL's headers to their wide-character
+#   versions.  LLVM's headers don't depend on them, so drop them.
+#
+# Usage:
+#   windows_install_llvm.py --version 23.1.5 --sha256 <hash> --dest <dir>
+#       [--deps-dir <vcpkg installed triplet dir>] [--tarball <local file>]
+#
+# The extracted files are reused if <dest> already contains a complete
+# installation (e.g. restored from a CI cache); the wrapper and native file
+# are always regenerated, as they contain the path of the Python interpreter.
+#
+# src/tools/ci/windows_install_llvm.py
+
+import argparse
+import hashlib
+import os
+import shutil
+import sys
+import tarfile
+import tempfile
+import urllib.request
+
+URL = ('https://github.com/llvm/llvm-project/releases/download/'
+       'llvmorg-{v}/clang+llvm-{v}-x86_64-pc-windows-msvc.tar.zst')
+
+COMPLETE_MARKER = '.complete'
+
+# zlib/zstd static libraries, built with the static CRT (/MT) like LLVM.
+# Maps the name we install them as to the names they might have.
+DEPS = {
+    'zlib.lib': ['zlib.lib', 'libzs.lib', 'zlibstatic.lib', 'zs.lib', 'z.lib',
+                 'libz.lib'],
+    'zstd.lib': ['zstd.lib', 'zstd_static.lib', 'libzstd.lib',
+                 'libzstd_static.lib'],
+}
+
+
+def find_dep(deps_dir, candidates):
+    """Find a release (non-debug) library with one of the given names."""
+    found = {}
+    for root, dirs, files in os.walk(deps_dir):
+        dirs[:] = [d for d in dirs if d.lower() != 'debug']
+        for f in files:
+            if f.lower() in candidates:
+                found.setdefault(f.lower(), os.path.join(root, f))
+    for c in candidates:
+        if c in found:
+            return found[c]
+    return None
+
+
+def list_libs(deps_dir):
+    for root, dirs, files in os.walk(deps_dir):
+        for f in files:
+            if f.lower().endswith('.lib'):
+                print('  ' + os.path.join(root, f))
+
+
+def wanted(relpath):
+    """Is this path (relative to the archive's top directory) needed?"""
+    if relpath in ('bin/llvm-config.exe', 'bin/clang.exe'):
+        return True
+    if relpath.startswith(('include/llvm/', 'include/llvm-c/',
+                           'lib/clang/', 'lib/cmake/llvm/')):
+        return True
+    # the LLVM component libraries, but not clang's and lld's
+    if (relpath.startswith('lib/LLVM') and relpath.endswith('.lib')
+            and '/' not in relpath[len('lib/'):]):
+        return True
+    return False
+
+
+def download(url, path, sha256):
+    print(f'downloading {url}', flush=True)
+    h = hashlib.sha256()
+    with urllib.request.urlopen(url) as r, open(path, 'wb') as f:
+        while True:
+            chunk = r.read(1024 * 1024)
+            if not chunk:
+                break
+            h.update(chunk)
+            f.write(chunk)
+    if h.hexdigest() != sha256.lower():
+        sys.exit(f'checksum mismatch for {url}: got {h.hexdigest()}, '
+                 f'expected {sha256}')
+
+
+def extract(tarball, dest):
+    import zstandard
+
+    print(f'extracting {tarball} to {dest}', flush=True)
+    # The release archives use a 1GB window (zstd --long=30).
+    dctx = zstandard.ZstdDecompressor(max_window_size=2**31)
+    count = 0
+    with open(tarball, 'rb') as f, dctx.stream_reader(f) as reader, \
+            tarfile.open(fileobj=reader, mode='r|') as tar:
+        for member in tar:
+            parts = member.name.split('/', 1)
+            if len(parts) < 2 or not wanted(parts[1]):
+                continue
+            if not (member.isfile() or member.isdir()):
+                continue
+            member.name = parts[1]
+            try:
+                tar.extract(member, dest, filter='data')
+            except TypeError:
+                # Python < 3.12
+                tar.extract(member, dest)
+            count += 1
+    print(f'extracted {count} files', flush=True)
+    for required in ('bin/llvm-config.exe', 'bin/clang.exe',
+                     'lib/LLVMCore.lib', 'include/llvm-c/Core.h'):
+        if not os.path.exists(os.path.join(dest, required)):
+            sys.exit(f'{required} not found in archive')
+
+
+# The wrapper is self-contained, as meson runs it as a separate process.
+WRAPPER = r'''#!/usr/bin/env python3
+# Generated by src/tools/ci/windows_install_llvm.py, see there.
+import os
+import subprocess
+import sys
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+REAL = os.path.join(HERE, 'bin', 'llvm-config.exe')
+DEPS = os.path.join(HERE, 'deps').replace('\\', '/')
+
+
+def rewrite(token):
+    base = token.replace('\\', '/').rsplit('/', 1)[-1].lower()
+    if token in ('-DUNICODE', '-D_UNICODE'):
+        return None
+    if base in ('zs.lib', 'zlib.lib', 'zlibstatic.lib'):
+        return DEPS + '/zlib.lib'
+    if base in ('zstd_static.lib', 'zstd.lib'):
+        return DEPS + '/zstd.lib'
+    if base in ('xml2s.lib', 'libxml2s.lib', 'libxml2.lib'):
+        return None
+    return token
+
+
+def main():
+    p = subprocess.run([REAL] + sys.argv[1:], stdout=subprocess.PIPE,
+                       universal_newlines=True)
+    for line in p.stdout.splitlines():
+        tokens = [rewrite(t) for t in line.split(' ')]
+        print(' '.join(t for t in tokens if t is not None))
+    sys.exit(p.returncode)
+
+
+if __name__ == '__main__':
+    main()
+'''
+
+
+def write_wrapper(dest):
+    wrapper = os.path.join(dest, 'llvm-config.py')
+    with open(wrapper, 'w', newline='\n') as f:
+        f.write(WRAPPER)
+
+    native = os.path.join(dest, 'native.ini')
+    python = sys.executable.replace('\\', '/')
+    with open(native, 'w', newline='\n') as f:
+        f.write('[binaries]\n')
+        f.write(f"llvm-config = ['{python}', "
+                f"'{wrapper.replace(chr(92), '/')}']\n")
+    print(f'wrote {wrapper} and {native}', flush=True)
+
+
+def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument('--version', required=True)
+    ap.add_argument('--sha256', required=True)
+    ap.add_argument('--dest', required=True)
+    ap.add_argument('--deps-dir',
+                    help='vcpkg installed/<triplet> directory with static '
+                    'zlib and zstd')
+    ap.add_argument('--tarball', help='use local archive instead of '
+                    'downloading it (for testing)')
+    args = ap.parse_args()
+
+    dest = os.path.abspath(args.dest)
+
+    if os.path.exists(os.path.join(dest, COMPLETE_MARKER)):
+        print(f'using existing installation in {dest}', flush=True)
+    else:
+        if not args.deps_dir:
+            sys.exit('--deps-dir is required for a new installation')
+        if os.path.exists(dest):
+            shutil.rmtree(dest)
+        os.makedirs(dest)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            tarball = args.tarball
+            if tarball is None:
+                tarball = os.path.join(tmp, 'llvm.tar.zst')
+                download(URL.format(v=args.version), tarball, args.sha256)
+            extract(tarball, dest)
+
+        os.makedirs(os.path.join(dest, 'deps'))
+        for lib, candidates in DEPS.items():
+            src = find_dep(args.deps_dir, candidates)
+            if src is None:
+                print(f'none of {candidates} found in {args.deps_dir}, '
+                      'which contains these libraries:')
+                list_libs(args.deps_dir)
+                sys.exit(1)
+            print(f'using {src} as {lib}', flush=True)
+            shutil.copy(src, os.path.join(dest, 'deps', lib))
+
+        with open(os.path.join(dest, COMPLETE_MARKER), 'w') as f:
+            f.write(args.version + '\n')
+
+    write_wrapper(dest)
+
+
+if __name__ == '__main__':
+    main()

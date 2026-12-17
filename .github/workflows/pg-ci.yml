@@ -890,10 +890,16 @@ jobs:
       PG_TEST_USE_UNIX_SOCKETS: 1
       TAR: "c:/windows/system32/tar.exe"
 
+      # Official LLVM release used for the JIT provider, see
+      # src/tools/ci/windows_install_llvm.py
+      LLVM_VERSION: 23.1.5
+      LLVM_SHA256: b2be33385ddc86e83511417a060de927ae8b09d1f3017cc3cdce5c73cd5029d7
+
       MESON_FEATURES: >-
         -Dauto_features=disabled
         -Dcpp_args=/std:c++20
         -Dldap=enabled
+        -Dllvm=enabled
         -Dplperl=enabled
         -Dplpython=enabled
         -Dssl=openssl
@@ -1045,11 +1051,43 @@ jobs:
           if (!$? -or !$vcvarsall) { throw 'Could not locate vcvarsall.bat' }
           Add-Content $env:GITHUB_ENV "VCVARSALL=$vcvarsall"
 
+      # LLVM for the JIT provider.  The official release archive is large,
+      # so cache the parts we need, together with static (/MT, like LLVM)
+      # builds of zlib and zstd, which LLVM's libraries depend on.
+      - name: Cache LLVM
+        id: llvm_cache
+        uses: actions/cache@v5
+        with:
+          path: ${{ runner.temp }}/llvm
+          key: llvm-windows-msvc-${{ env.LLVM_VERSION }}-${{ hashFiles('src/tools/ci/windows_install_llvm.py') }}
+
+      - name: Build zlib and zstd for LLVM
+        if: steps.llvm_cache.outputs.cache-hit != 'true'
+        shell: pwsh
+        run: |
+          & "$env:VCPKG_INSTALLATION_ROOT\vcpkg.exe" install zlib:x64-windows-static zstd:x64-windows-static
+          if (!$?) { throw 'cmdfail' }
+          Get-ChildItem -Recurse -Filter *.lib "$env:VCPKG_INSTALLATION_ROOT\installed" |
+            ForEach-Object { $_.FullName }
+
+      - name: Install LLVM
+        shell: pwsh
+        run: |
+          python -m pip install zstandard
+          if (!$?) { throw 'cmdfail' }
+          python src/tools/ci/windows_install_llvm.py `
+            --version $env:LLVM_VERSION --sha256 $env:LLVM_SHA256 `
+            --dest "$env:RUNNER_TEMP\llvm" `
+            --deps-dir "$env:VCPKG_INSTALLATION_ROOT\installed\x64-windows-static"
+          if (!$?) { throw 'cmdfail' }
+          Add-Content $env:GITHUB_ENV "LLVM_NATIVE_FILE=$env:RUNNER_TEMP\llvm\native.ini"
+
       - name: Configure
         run: |
           call "%VCVARSALL%" x64
           meson setup ^
             --backend ninja ^
+            --native-file "%LLVM_NATIVE_FILE%" ^
             ${{env.MESON_COMMON_PG_CONFIG_ARGS}} ^
             ${{env.MESON_FEATURES}} ^
             --buildtype debug ^
@@ -1062,6 +1100,21 @@ jobs:
           call "%VCVARSALL%" x64
           ninja -C build ${{env.MBUILD_TARGET}} || exit 1
           ninja -C build -t missingdeps
+
+      - name: JIT smoke test
+        shell: bash
+        run: bash src/tools/ci/jit_smoke_test.sh build
+
+      # Running all tests with JIT forced on would take too long, so do it
+      # only for the main regression tests, in one of the slices.
+      - name: Test regress with JIT
+        if: matrix.slice == 1
+        env:
+          PG_TEST_INITDB_EXTRA_OPTS: -c jit=on -c jit_above_cost=0
+        run: |
+          call "%VCVARSALL%" x64
+          meson test ${{env.MTEST_ARGS}} --suite setup --logbase setup-jit || exit 1
+          meson test ${{env.MTEST_ARGS}} --suite regress --logbase regress-jit
 
       - name: Test world
         env:
@@ -1190,50 +1243,8 @@ jobs:
       - *ccache_decide_save_step
       - *ccache_save_step
 
-      # If the JIT provider can't be loaded, postgres silently disables JIT,
-      # and all tests would pass without using it.  So check explicitly that
-      # JIT is available and that JITed code works, including raising an
-      # error from a function called by JITed code.
       - name: JIT smoke test
-        run: |
-          set -eo pipefail
-          smoke=build/jit-smoke
-          rm -rf $smoke
-          meson install -C build --quiet --destdir "$PWD/$smoke/inst"
-          bindir=$(dirname "$(find $smoke/inst -name initdb.exe | head -n 1)")
-          export PATH="$PWD/$bindir:$PATH"
-          find $smoke/inst -name 'llvmjit*'
-
-          initdb --no-instructions -A trust -U postgres -D $smoke/data > $smoke/initdb.log
-          trap 'pg_ctl -D $smoke/data -m immediate stop || true; cat $smoke/server.log' EXIT
-          pg_ctl -D $smoke/data -l $smoke/server.log -w \
-            -o "-p 54329 -c listen_addresses=localhost -c jit=on -c jit_above_cost=0 -c jit_optimize_above_cost=0" start
-
-          # psql is a native Windows program, strip the \r of its CRLFs
-          q() {
-            psql -X -h localhost -p 54329 -U postgres -At -v ON_ERROR_STOP=1 -c "$1" | tr -d '\r'
-          }
-
-          echo "::group::pg_jit_available()"
-          test "$(q 'SELECT pg_jit_available()')" = t
-          echo "::endgroup::"
-
-          echo "::group::expressions and deforming"
-          q "CREATE TABLE jit_t AS SELECT g AS a, g::text AS b, NULL::int AS c FROM generate_series(1, 10000) g"
-          q "EXPLAIN (ANALYZE, BUFFERS OFF) SELECT sum(a), count(b) FROM jit_t WHERE a % 3 = 0" | tee $smoke/explain.out
-          grep -q '^JIT:' $smoke/explain.out
-          test "$(q 'SELECT sum(a), count(b) FROM jit_t WHERE a % 3 = 0')" = "16668333|3333"
-          echo "::endgroup::"
-
-          echo "::group::error raised below JITed code"
-          if q "SELECT sum(1 / (a - 5000)) FROM jit_t" 2> $smoke/error.out; then
-            echo "expected division by zero error"; exit 1
-          fi
-          cat $smoke/error.out
-          grep -q 'division by zero' $smoke/error.out
-          # the backend must have survived the error, and the server too
-          test "$(q 'SELECT count(*) FROM jit_t WHERE c IS NULL')" = 10000
-          echo "::endgroup::"
+        run: bash src/tools/ci/jit_smoke_test.sh build
 
       - name: Test world
         run: *meson_test_world_cmd
