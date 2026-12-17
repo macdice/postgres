@@ -1180,7 +1180,10 @@ llvm_log_jit_error(void *ctx, LLVMErrorRef error)
 static LLVMOrcObjectLayerRef
 llvm_create_object_layer(void *Ctx, LLVMOrcExecutionSessionRef ES, const char *Triple)
 {
-#if LLVM_VERSION_MAJOR >= 22
+#if defined(USE_LLVM_WINDOWS_OBJECT_LAYER)
+	LLVMOrcObjectLayerRef objlayer =
+		LLVMOrcCreateRTDyldObjectLinkingLayerForWindows(ES);
+#elif LLVM_VERSION_MAJOR >= 22
 	LLVMOrcObjectLayerRef objlayer =
 		LLVMOrcCreateRTDyldObjectLinkingLayerWithSectionMemoryManagerReserveAlloc(ES, true);
 #elif defined(USE_LLVM_BACKPORT_SECTION_MEMORY_MANAGER)

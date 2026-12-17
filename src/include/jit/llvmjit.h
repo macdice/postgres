@@ -20,7 +20,7 @@
 #include "jit/llvmjit_backport.h"
 
 #include <llvm-c/Types.h>
-#ifdef USE_LLVM_BACKPORT_SECTION_MEMORY_MANAGER
+#if defined(USE_LLVM_BACKPORT_SECTION_MEMORY_MANAGER) || defined(USE_LLVM_WINDOWS_OBJECT_LAYER)
 #include <llvm-c/OrcEE.h>
 #endif
 
@@ -143,6 +143,9 @@ extern LLVMTypeRef LLVMGetFunctionReturnType(LLVMValueRef r);
 extern LLVMTypeRef LLVMGetFunctionType(LLVMValueRef r);
 #ifdef USE_LLVM_BACKPORT_SECTION_MEMORY_MANAGER
 extern LLVMOrcObjectLayerRef LLVMOrcCreateRTDyldObjectLinkingLayerWithSafeSectionMemoryManager(LLVMOrcExecutionSessionRef ES);
+#endif
+#ifdef USE_LLVM_WINDOWS_OBJECT_LAYER
+extern LLVMOrcObjectLayerRef LLVMOrcCreateRTDyldObjectLinkingLayerForWindows(LLVMOrcExecutionSessionRef ES);
 #endif
 
 #ifdef __cplusplus

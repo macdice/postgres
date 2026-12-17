@@ -19,4 +19,18 @@
 #define USE_LLVM_BACKPORT_SECTION_MEMORY_MANAGER
 #endif
 
+/*
+ * On Windows, RuntimeDyld resolves the IMAGE_REL_AMD64_ADDR32NB relocations
+ * in the unwind tables (.pdata/.xdata) relative to the lowest section
+ * address, so all sections of an object need to be within 4GB of each
+ * other.  Use the same reserving memory manager as above for LLVM < 22, and
+ * a Windows-specific object linking layer (see llvmjit_wrap.cpp).
+ */
+#if defined(_WIN32)
+#define USE_LLVM_WINDOWS_OBJECT_LAYER
+#if LLVM_VERSION_MAJOR < 22 && !defined(USE_LLVM_BACKPORT_SECTION_MEMORY_MANAGER)
+#define USE_LLVM_BACKPORT_SECTION_MEMORY_MANAGER
+#endif
+#endif
+
 #endif
