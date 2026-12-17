@@ -156,4 +156,7 @@ varbit.o: CFLAGS += ${CFLAGS_VECTORIZE}
 
 varlena.o: varlena.c levenshtein.c
 
+# the vendored Intel Decimal Floating-Point Math Library, for DECFLOAT
+SUBDIRS = libbid
+
 include $(top_srcdir)/src/backend/common.mk

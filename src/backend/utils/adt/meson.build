@@ -10,6 +10,14 @@ vectorize_backend_lib = static_library('vectorize_backend_lib',
 
 backend_link_with += vectorize_backend_lib
 
+# The vendored Intel Decimal Floating-Point Math Library, for DECFLOAT
+subdir('libbid')
+backend_link_with += static_library('libbid',
+  libbid_sources,
+  dependencies: [backend_code],
+  kwargs: internal_lib_args,
+)
+
 backend_sources += files(
   'acl.c',
   'amutils.c',
