@@ -66,10 +66,15 @@ static LLVMValueRef create_LifetimeEnd(LLVMModuleRef mod);
 #endif
 
 /* macro making it easier to call ExecEval* functions */
+/*
+ * The array always starts with a dummy element, as an empty initializer list
+ * (if no arguments are passed) isn't valid before C23, and e.g. MSVC rejects
+ * it.
+ */
 #define build_EvalXFunc(b, mod, funcname, v_state, op, ...) \
 	build_EvalXFuncInt(b, mod, funcname, v_state, op, \
-					   lengthof(((LLVMValueRef[]){__VA_ARGS__})), \
-					   ((LLVMValueRef[]){__VA_ARGS__}))
+					   lengthof(((LLVMValueRef[]){NULL, __VA_ARGS__})) - 1, \
+					   ((LLVMValueRef[]){NULL, __VA_ARGS__}) + 1)
 
 
 /*
