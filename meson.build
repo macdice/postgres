@@ -924,7 +924,20 @@ endif
 llvmopt = get_option('llvm')
 llvm = not_found_dep
 if have_cxx
-  llvm = dependency('llvm', version: '>=14', method: 'config-tool', required: llvmopt)
+  llvm_kwargs = {}
+  if cc.get_id() == 'msvc'
+    # The official LLVM releases for Windows only contain static libraries
+    # (there is no libLLVM DLL with the C++ API), so link statically.  Ask
+    # only for the components we need, as linking all of them would be
+    # pointlessly slow.  The list matches the one in config/llvm.m4.
+    llvm_kwargs = {
+      'static': true,
+      'modules': ['engine', 'debuginfodwarf', 'orcjit', 'passes', 'native'],
+      'optional_modules': ['perfjitevents'],
+    }
+  endif
+  llvm = dependency('llvm', version: '>=14', method: 'config-tool', required: llvmopt,
+    kwargs: llvm_kwargs)
 
   if llvm.found()
 
