@@ -143,6 +143,9 @@ do
 	test "$f" = src/pl/plpython/spiexceptions.h && continue
 	test "$f" = src/pl/tcl/pltclerrcodes.h && continue
 
+	# The vendored Intel library, and our glue, which is compiled with it.
+	test "$f" = "${f#src/backend/utils/adt/libbid/}" || continue
+
 	# Also not meant to be included standalone.
 	test "$f" = contrib/isn/EAN13.h && continue
 	test "$f" = contrib/isn/ISBN.h && continue

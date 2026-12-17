@@ -32,6 +32,7 @@ src/backend/jit/llvm/SectionMemoryManager.cpp		-whitespace
 src/backend/jit/llvm/SectionMemoryManager.LICENSE	-whitespace
 src/backend/regex/COPYRIGHT		-whitespace
 src/backend/snowball/libstemmer/*.c	-whitespace
+src/backend/utils/adt/libbid/intel/*	-whitespace
 src/backend/utils/mb/Unicode/*-std.txt	-whitespace
 src/include/jit/SectionMemoryManager.h	-whitespace
 src/include/snowball/libstemmer/*	-whitespace
