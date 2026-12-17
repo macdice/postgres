@@ -493,4 +493,14 @@
 
 # no brin opclass for the geometric types except box
 
+# decimal floating point (DECFLOAT) types
+{ opcmethod => 'btree', opcname => 'decfloat16_ops',
+  opcfamily => 'btree/decfloat16_ops', opcintype => 'decfloat16' },
+{ opcmethod => 'hash', opcname => 'decfloat16_ops',
+  opcfamily => 'hash/decfloat16_ops', opcintype => 'decfloat16' },
+{ opcmethod => 'btree', opcname => 'decfloat34_ops',
+  opcfamily => 'btree/decfloat34_ops', opcintype => 'decfloat34' },
+{ opcmethod => 'hash', opcname => 'decfloat34_ops',
+  opcfamily => 'hash/decfloat34_ops', opcintype => 'decfloat34' },
+
 ]

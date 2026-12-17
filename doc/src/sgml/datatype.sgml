@@ -116,6 +116,18 @@
       </row>
 
       <row>
+       <entry><type>decfloat(16)</type></entry>
+       <entry><type>decfloat16</type></entry>
+       <entry>decimal floating-point number with 16 digits (8 bytes)</entry>
+      </row>
+
+      <row>
+       <entry><type>decfloat(34)</type></entry>
+       <entry><type>decfloat</type>, <type>decfloat34</type></entry>
+       <entry>decimal floating-point number with 34 digits (16 bytes)</entry>
+      </row>
+
+      <row>
        <entry><type>double precision</type></entry>
        <entry><type>float</type>, <type>float8</type></entry>
        <entry>double precision floating-point number (8 bytes)</entry>
@@ -410,6 +422,19 @@
         <entry>8 bytes</entry>
         <entry>variable-precision, inexact</entry>
         <entry>15 decimal digits precision</entry>
+       </row>
+
+       <row>
+        <entry><type>decfloat(16)</type></entry>
+        <entry>8 bytes</entry>
+        <entry>decimal floating-point, inexact</entry>
+        <entry>16 decimal digits precision, exponents -398 to +369</entry>
+       </row>
+       <row>
+        <entry><type>decfloat(34)</type></entry>
+        <entry>16 bytes</entry>
+        <entry>decimal floating-point, inexact</entry>
+        <entry>34 decimal digits precision, exponents -6176 to +6111</entry>
        </row>
 
        <row>
@@ -911,6 +936,133 @@ FROM generate_series(-3.5, 3.5, 1) AS x;
      outside the allowed range draw an error.
      <type>float</type> with no precision specified is taken to mean
      <type>double precision</type>.
+    </para>
+
+   </sect2>
+
+   <sect2 id="datatype-decfloat">
+    <title>Decimal Floating-Point Types</title>
+
+    <indexterm zone="datatype-decfloat">
+     <primary>decfloat</primary>
+    </indexterm>
+
+    <indexterm zone="datatype-decfloat">
+     <primary>decimal floating point</primary>
+    </indexterm>
+
+    <para>
+     The SQL-standard type <type>decfloat(<replaceable>p</replaceable>)</type>
+     stores decimal floating-point numbers, as defined by the IEEE 754
+     <literal>decimal64</literal> and <literal>decimal128</literal> formats.
+     A value consists of a sign, a coefficient of up to 16 or 34 decimal
+     digits, and a decimal exponent.  Like <type>double precision</type>,
+     these types have a fixed size, are fast compared with
+     <type>numeric</type>, and round results that need more digits than the
+     precision allows.  Unlike <type>double precision</type>, they represent
+     decimal fractions such as <literal>0.1</literal> exactly, so calculations
+     on money amounts and other decimal quantities give the results you would
+     get by hand, up to the precision of the type:
+<programlisting>
+SELECT 0.1::decfloat + 0.2::decfloat, 0.1::float8 + 0.2::float8;
+ ?column? |      ?column?
+----------+---------------------
+ 0.3      | 0.30000000000000004
+</programlisting>
+    </para>
+
+    <para>
+     <type>decfloat(<replaceable>p</replaceable>)</type> selects the
+     <type>decfloat16</type> type for <replaceable>p</replaceable> from 1 to
+     16, and the <type>decfloat34</type> type for <replaceable>p</replaceable>
+     from 17 to 34.  <type>decfloat</type> with no precision specified means
+     <type>decfloat(34)</type>.  The two types have the following
+     properties:
+
+     <itemizedlist>
+      <listitem>
+       <para>
+        <type>decfloat(16)</type> occupies 8 bytes, and holds values with up
+        to 16 significant digits and magnitudes from about
+        <literal>1E-383</literal> to <literal>9.999999999999999E+384</literal>,
+        plus smaller (subnormal) values with fewer significant digits, down
+        to <literal>1E-398</literal>.
+       </para>
+      </listitem>
+      <listitem>
+       <para>
+        <type>decfloat(34)</type> occupies 16 bytes, and holds values with up
+        to 34 significant digits and magnitudes from about
+        <literal>1E-6143</literal> to
+        <literal>9.999999999999999999999999999999999E+6144</literal>, plus
+        subnormal values down to <literal>1E-6176</literal>.
+       </para>
+      </listitem>
+     </itemizedlist>
+    </para>
+
+    <para>
+     A <type>decfloat</type> value remembers the exponent it was written
+     with, so trailing zeros are preserved: <literal>1.50</literal>,
+     <literal>1.5</literal> and <literal>1.500</literal> are distinct
+     values that compare equal, and display differently.  Arithmetic
+     results have the exponent that IEEE 754 prefers when the result is
+     exact: for example, <literal>1.10 * 2</literal> is
+     <literal>2.20</literal> and <literal>2.50 + 1</literal> is
+     <literal>3.50</literal>.  Values whose exponent is positive, or that are
+     smaller in magnitude than <literal>1E-6</literal>, are displayed in
+     scientific notation, such as <literal>1E+3</literal> (which is equal to,
+     but distinct from, <literal>1000</literal>).  This is the same
+     convention used by other SQL implementations of <type>decfloat</type>.
+    </para>
+
+    <para>
+     When a value has more significant digits than the precision allows, it
+     is rounded to the nearest representable value, with ties rounded to an
+     even last digit.  Input values that are too large in magnitude raise an
+     error, as do nonzero input values that would round to zero.  By default,
+     arithmetic that overflows or underflows in the same way also raises an
+     error, as does division by zero and an invalid operation such as
+     <literal>Infinity - Infinity</literal>.  Setting <xref
+     linkend="guc-decfloat-exceptions"/> to <literal>warning</literal>
+     instead gives the result specified by IEEE 754 with a warning, as IBM
+     Db2 does:
+<programlisting>
+SET decfloat_exceptions = warning;
+SELECT 1::decfloat / 0;
+WARNING:  decimal floating-point division by zero
+DETAIL:  The result is infinity.
+ ?column?
+----------
+ Infinity
+</programlisting>
+    </para>
+
+    <para>
+     In addition to ordinary numeric values, the decimal floating-point types
+     have the special values <literal>Infinity</literal>,
+     <literal>-Infinity</literal> and <literal>NaN</literal>, which behave as
+     they do for the binary floating-point types (see <xref
+     linkend="datatype-float"/>); in particular, <literal>NaN</literal> is
+     considered equal to itself and greater than all other values, so that
+     the types can be sorted and indexed.  Negative zero is equal to zero.
+    </para>
+
+    <para>
+     Integers, <type>numeric</type> and <type>decfloat(16)</type> can be
+     converted implicitly to <type>decfloat</type>, and
+     <type>decfloat</type> can be converted implicitly to
+     <type>real</type> and <type>double precision</type>.  Conversion to
+     <type>numeric</type> is exact, and keeps trailing zeros as the scale.
+     Conversion from <type>real</type> and <type>double precision</type> uses
+     the shortest decimal representation of the binary value, so
+     <literal>0.1::float8::decfloat</literal> is <literal>0.1</literal>.
+     Conversion to integer types rounds ties to the even integer.  The
+     <function>sum</function>, <function>avg</function>,
+     <function>min</function> and <function>max</function> aggregates, the
+     arithmetic operators <literal>+</literal>, <literal>-</literal>,
+     <literal>*</literal> and <literal>/</literal>, and the
+     <function>abs</function> function are provided.
     </para>
 
    </sect2>

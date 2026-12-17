@@ -2029,4 +2029,24 @@
 { amprocfamily => 'brin/box_inclusion_ops', amproclefttype => 'box',
   amprocrighttype => 'box', amprocnum => '13', amproc => 'box_contain' },
 
+# decimal floating point (DECFLOAT) types
+{ amprocfamily => 'btree/decfloat16_ops', amproclefttype => 'decfloat16',
+  amprocrighttype => 'decfloat16', amprocnum => '1',
+  amproc => 'btdecfloat16cmp' },
+{ amprocfamily => 'hash/decfloat16_ops', amproclefttype => 'decfloat16',
+  amprocrighttype => 'decfloat16', amprocnum => '1',
+  amproc => 'hashdecfloat16' },
+{ amprocfamily => 'hash/decfloat16_ops', amproclefttype => 'decfloat16',
+  amprocrighttype => 'decfloat16', amprocnum => '2',
+  amproc => 'hashdecfloat16extended' },
+{ amprocfamily => 'btree/decfloat34_ops', amproclefttype => 'decfloat34',
+  amprocrighttype => 'decfloat34', amprocnum => '1',
+  amproc => 'btdecfloat34cmp' },
+{ amprocfamily => 'hash/decfloat34_ops', amproclefttype => 'decfloat34',
+  amprocrighttype => 'decfloat34', amprocnum => '1',
+  amproc => 'hashdecfloat34' },
+{ amprocfamily => 'hash/decfloat34_ops', amproclefttype => 'decfloat34',
+  amprocrighttype => 'decfloat34', amprocnum => '2',
+  amproc => 'hashdecfloat34extended' },
+
 ]

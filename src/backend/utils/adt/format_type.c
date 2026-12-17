@@ -221,6 +221,14 @@ format_type_extended(Oid type_oid, int32 typemod, uint16 flags)
 				buf = pstrdup("character");
 			break;
 
+		case DECFLOAT16OID:
+			buf = pstrdup("decfloat(16)");
+			break;
+
+		case DECFLOAT34OID:
+			buf = pstrdup("decfloat(34)");
+			break;
+
 		case FLOAT4OID:
 			buf = pstrdup("real");
 			break;

@@ -692,4 +692,28 @@
 { aggfnoid => 'any_value(anyelement)', aggtransfn => 'any_value_transfn',
   aggcombinefn => 'any_value_transfn', aggtranstype => 'anyelement' },
 
+# decimal floating point (DECFLOAT) types
+{ aggfnoid => 'sum(decfloat16)', aggtransfn => 'decfloat16pl',
+  aggcombinefn => 'decfloat16pl', aggtranstype => 'decfloat16' },
+{ aggfnoid => 'max(decfloat16)', aggtransfn => 'decfloat16larger',
+  aggcombinefn => 'decfloat16larger', aggsortop => '>(decfloat16,decfloat16)',
+  aggtranstype => 'decfloat16' },
+{ aggfnoid => 'min(decfloat16)', aggtransfn => 'decfloat16smaller',
+  aggcombinefn => 'decfloat16smaller', aggsortop => '<(decfloat16,decfloat16)',
+  aggtranstype => 'decfloat16' },
+{ aggfnoid => 'avg(decfloat16)', aggtransfn => 'decfloat16_avg_accum',
+  aggfinalfn => 'decfloat_avg', aggcombinefn => 'decfloat_avg_combine',
+  aggtranstype => '_decfloat34', agginitval => '{0,0}' },
+{ aggfnoid => 'sum(decfloat34)', aggtransfn => 'decfloat34pl',
+  aggcombinefn => 'decfloat34pl', aggtranstype => 'decfloat34' },
+{ aggfnoid => 'max(decfloat34)', aggtransfn => 'decfloat34larger',
+  aggcombinefn => 'decfloat34larger', aggsortop => '>(decfloat34,decfloat34)',
+  aggtranstype => 'decfloat34' },
+{ aggfnoid => 'min(decfloat34)', aggtransfn => 'decfloat34smaller',
+  aggcombinefn => 'decfloat34smaller', aggsortop => '<(decfloat34,decfloat34)',
+  aggtranstype => 'decfloat34' },
+{ aggfnoid => 'avg(decfloat34)', aggtransfn => 'decfloat34_avg_accum',
+  aggfinalfn => 'decfloat_avg', aggcombinefn => 'decfloat_avg_combine',
+  aggtranstype => '_decfloat34', agginitval => '{0,0}' },
+
 ]

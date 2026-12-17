@@ -53,6 +53,7 @@ OBJS_COMMON = \
 	config_info.o \
 	controldata_utils.o \
 	d2s.o \
+	decfloat.o \
 	encnames.o \
 	exec.o \
 	f2s.o \

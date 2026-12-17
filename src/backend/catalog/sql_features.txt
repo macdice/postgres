@@ -427,7 +427,7 @@ T056	Multi-character TRIM functions			YES
 T061	UCS support			YES	
 T062	Character length units			NO	
 T071	BIGINT data type			YES	
-T076	DECFLOAT data type			NO	
+T076	DECFLOAT data type			YES	
 T081	Optional string types maximum length			YES	
 T101	Enhanced nullability determination			NO	
 T111	Updatable joins, unions, and columns			NO	

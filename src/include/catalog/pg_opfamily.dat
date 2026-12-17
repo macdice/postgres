@@ -309,4 +309,14 @@
 { oid => '6158',
   opfmethod => 'gist', opfname => 'multirange_ops' },
 
+# decimal floating point (DECFLOAT) types
+{ oid => '8883',
+  opfmethod => 'btree', opfname => 'decfloat16_ops' },
+{ oid => '8884',
+  opfmethod => 'hash', opfname => 'decfloat16_ops' },
+{ oid => '8885',
+  opfmethod => 'btree', opfname => 'decfloat34_ops' },
+{ oid => '8886',
+  opfmethod => 'hash', opfname => 'decfloat34_ops' },
+
 ]

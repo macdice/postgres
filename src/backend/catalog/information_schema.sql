@@ -120,6 +120,8 @@ RETURN
                    END
          WHEN 700 /*float4*/ THEN 24 /*FLT_MANT_DIG*/
          WHEN 701 /*float8*/ THEN 53 /*DBL_MANT_DIG*/
+         WHEN 8777 /*decfloat16*/ THEN 16
+         WHEN 8779 /*decfloat34*/ THEN 34
          ELSE null
   END;
 
@@ -130,7 +132,7 @@ CREATE FUNCTION _pg_numeric_precision_radix(typid oid, typmod int4) RETURNS inte
     RETURNS NULL ON NULL INPUT
 RETURN
   CASE WHEN $1 IN (21, 23, 20, 700, 701) THEN 2
-       WHEN $1 IN (1700) THEN 10
+       WHEN $1 IN (1700, 8777, 8779) THEN 10
        ELSE null
   END;
 

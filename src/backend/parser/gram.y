@@ -572,7 +572,7 @@ static Node *makeRecursiveViewSelect(char *relname, List *aliases, Node *query);
 %type <list>	copy_options
 
 %type <typnam>	Typename SimpleTypename ConstTypename
-				GenericType Numeric opt_float JsonType
+				GenericType Numeric opt_float opt_decfloat JsonType
 				Character ConstCharacter
 				CharacterWithLength CharacterWithoutLength
 				ConstDatetime ConstInterval
@@ -733,7 +733,7 @@ static Node *makeRecursiveViewSelect(char *relname, List *aliases, Node *query);
 	CURRENT_CATALOG CURRENT_DATE CURRENT_ROLE CURRENT_SCHEMA
 	CURRENT_TIME CURRENT_TIMESTAMP CURRENT_USER CURSOR CYCLE
 
-	DATA_P DATABASE DAY_P DEALLOCATE DEC DECIMAL_P DECLARE DEFAULT DEFAULTS
+	DATA_P DATABASE DAY_P DEALLOCATE DEC DECFLOAT DECIMAL_P DECLARE DEFAULT DEFAULTS
 	DEFERRABLE DEFERRED DEFINER DELETE_P DELIMITER DELIMITERS DEPENDS DEPTH DESC
 	DETACH DICTIONARY DISABLE_P DISCARD DISTINCT DO DOCUMENT_P DOMAIN_P
 	DOUBLE_P DROP
@@ -14964,6 +14964,11 @@ Numeric:	INT_P
 					$$ = SystemTypeName("float8");
 					$$->location = @1;
 				}
+			| DECFLOAT opt_decfloat
+				{
+					$$ = $2;
+					$$->location = @1;
+				}
 			| DECIMAL_P opt_type_modifiers
 				{
 					$$ = SystemTypeName("numeric");
@@ -15013,6 +15018,33 @@ opt_float:	'(' Iconst ')'
 			| /*EMPTY*/
 				{
 					$$ = SystemTypeName("float8");
+				}
+		;
+
+/*
+ * DECFLOAT(p) maps to the narrowest decimal floating point type with at least
+ * p digits of precision, as the SQL standard permits; DECFLOAT has 34.
+ */
+opt_decfloat:	'(' Iconst ')'
+				{
+					if ($2 < 1)
+						ereport(ERROR,
+								(errcode(ERRCODE_INVALID_PARAMETER_VALUE),
+								 errmsg("precision for type decfloat must be at least 1 digit"),
+								 parser_errposition(@2)));
+					else if ($2 <= 16)
+						$$ = SystemTypeName("decfloat16");
+					else if ($2 <= 34)
+						$$ = SystemTypeName("decfloat34");
+					else
+						ereport(ERROR,
+								(errcode(ERRCODE_INVALID_PARAMETER_VALUE),
+								 errmsg("precision for type decfloat must be at most 34 digits"),
+								 parser_errposition(@2)));
+				}
+			| /*EMPTY*/
+				{
+					$$ = SystemTypeName("decfloat34");
 				}
 		;
 
@@ -18433,6 +18465,7 @@ col_name_keyword:
 			| CHARACTER
 			| COALESCE
 			| DEC
+			| DECFLOAT
 			| DECIMAL_P
 			| EXISTS
 			| EXTRACT
@@ -18715,6 +18748,7 @@ bare_label_keyword:
 			| DATABASE
 			| DEALLOCATE
 			| DEC
+			| DECFLOAT
 			| DECIMAL_P
 			| DECLARE
 			| DEFAULT

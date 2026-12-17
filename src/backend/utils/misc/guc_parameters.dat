@@ -748,6 +748,14 @@
   ifdef => 'DEBUG_NODE_TESTS_ENABLED',
 },
 
+{ name => 'decfloat_exceptions', type => 'enum', context => 'PGC_USERSET', group => 'CLIENT_CONN_STATEMENT',
+  short_desc => 'Sets how exceptional DECFLOAT arithmetic results are reported.',
+  long_desc => 'Overflow, underflow to zero, division by zero and invalid operations either raise an error, or return the IEEE 754 result (such as Infinity or NaN) with a warning.',
+  variable => 'decfloat_exceptions',
+  boot_val => 'DECFLOAT_EXCEPTIONS_ERROR',
+  options => 'decfloat_exceptions_options',
+},
+
 { name => 'default_statistics_target', type => 'int', context => 'PGC_USERSET', group => 'QUERY_TUNING_OTHER',
   short_desc => 'Sets the default statistics target.',
   long_desc => 'This applies to table columns that have not had a column-specific target set via ALTER TABLE SET STATISTICS.',

@@ -96,6 +96,7 @@
 #include "tsearch/ts_cache.h"
 #include "utils/builtins.h"
 #include "utils/bytea.h"
+#include "utils/decfloat.h"
 #include "utils/float.h"
 #include "utils/guc_hooks.h"
 #include "utils/guc_tables.h"
@@ -129,6 +130,15 @@ static const struct config_enum_entry bytea_output_options[] = {
 };
 
 StaticAssertDecl(lengthof(bytea_output_options) == (BYTEA_OUTPUT_HEX + 2),
+				 "array length mismatch");
+
+static const struct config_enum_entry decfloat_exceptions_options[] = {
+	{"error", DECFLOAT_EXCEPTIONS_ERROR, false},
+	{"warning", DECFLOAT_EXCEPTIONS_WARNING, false},
+	{NULL, 0, false}
+};
+
+StaticAssertDecl(lengthof(decfloat_exceptions_options) == (DECFLOAT_EXCEPTIONS_WARNING + 2),
 				 "array length mismatch");
 
 /*

@@ -11028,6 +11028,34 @@ COPY postgres_log FROM '/full/path/to/logfile.csv' WITH csv;
       </listitem>
      </varlistentry>
 
+     <varlistentry id="guc-decfloat-exceptions" xreflabel="decfloat_exceptions">
+      <term><varname>decfloat_exceptions</varname> (<type>enum</type>)
+      <indexterm>
+       <primary><varname>decfloat_exceptions</varname> configuration parameter</primary>
+      </indexterm>
+      </term>
+      <listitem>
+       <para>
+        Controls what happens when arithmetic on the decimal floating-point
+        types (see <xref linkend="datatype-decfloat"/>) overflows, produces
+        a nonzero result too small to represent, divides a nonzero number by
+        zero, or is an invalid operation such as
+        <literal>Infinity - Infinity</literal> or <literal>0 / 0</literal>.
+        With <literal>error</literal> (the default), these raise an error
+        with SQLSTATE <literal>22003</literal> (numeric value out of range)
+        or <literal>22012</literal> (division by zero).  With
+        <literal>warning</literal>, the result is the value that IEEE 754
+        specifies (<literal>Infinity</literal>, <literal>-Infinity</literal>,
+        zero or <literal>NaN</literal>), and a warning is issued with
+        SQLSTATE <literal>0168D</literal> (invalid operation),
+        <literal>0168E</literal> (overflow or underflow) or
+        <literal>0168F</literal> (division by zero), as in IBM Db2.  Each
+        kind of warning is issued at most once per statement.
+        Conversions to other types are not affected.
+       </para>
+      </listitem>
+     </varlistentry>
+
      <varlistentry id="guc-xmlbinary" xreflabel="xmlbinary">
       <term><varname>xmlbinary</varname> (<type>enum</type>)
       <indexterm>

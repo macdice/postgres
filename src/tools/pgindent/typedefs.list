@@ -654,6 +654,13 @@ DdlOption
 DeClonePtrType
 DeadLockState
 DeallocateStmt
+DecFloat16
+DecFloat34
+DecFloatCondition
+DecFloatExceptions
+DecFloatKind
+DecFloatParseResult
+DecFloatParts
 DeclareCursorStmt
 DecodedBkpBlock
 DecodedXLogRecord

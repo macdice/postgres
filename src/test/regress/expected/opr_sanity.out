@@ -892,6 +892,20 @@ tid_block(tid)
 tid_offset(tid)
 uuid_larger(uuid,uuid)
 uuid_smaller(uuid,uuid)
+decfloat16eq(decfloat(16),decfloat(16))
+decfloat16ne(decfloat(16),decfloat(16))
+decfloat16lt(decfloat(16),decfloat(16))
+decfloat16le(decfloat(16),decfloat(16))
+decfloat16gt(decfloat(16),decfloat(16))
+decfloat16ge(decfloat(16),decfloat(16))
+btdecfloat16cmp(decfloat(16),decfloat(16))
+decfloat34eq(decfloat(34),decfloat(34))
+decfloat34ne(decfloat(34),decfloat(34))
+decfloat34lt(decfloat(34),decfloat(34))
+decfloat34le(decfloat(34),decfloat(34))
+decfloat34gt(decfloat(34),decfloat(34))
+decfloat34ge(decfloat(34),decfloat(34))
+btdecfloat34cmp(decfloat(34),decfloat(34))
 -- Check that functions without argument are not marked as leakproof.
 SELECT p1.oid::regprocedure
 FROM pg_proc p1 JOIN pg_namespace pn
@@ -2233,6 +2247,8 @@ ORDER BY 1, 2, 3;
                     | array_ops          | array_ops          | anyarray
                     | bpchar_ops         | bpchar_ops         | character
                     | bpchar_pattern_ops | bpchar_pattern_ops | character
+                    | decfloat16_ops     | decfloat16_ops     | decfloat(16)
+                    | decfloat34_ops     | decfloat34_ops     | decfloat(34)
                     | float_ops          | float4_ops         | real
                     | float_ops          | float8_ops         | double precision
                     | interval_ops       | interval_ops       | interval
@@ -2245,7 +2261,7 @@ ORDER BY 1, 2, 3;
                     | record_ops         | record_ops         | record
                     | tsquery_ops        | tsquery_ops        | tsquery
                     | tsvector_ops       | tsvector_ops       | tsvector
-(18 rows)
+(20 rows)
 
 -- **************** pg_index ****************
 -- Look for illegal values in pg_index fields.

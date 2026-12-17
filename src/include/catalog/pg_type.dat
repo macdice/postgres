@@ -704,4 +704,19 @@
   typname => 'oid8', typlen => '8', typbyval => 't', typcategory => 'N',
   typinput => 'oid8in', typoutput => 'oid8out', typreceive => 'oid8recv',
   typsend => 'oid8send', typalign => 'd' },
+
+# decimal floating point types
+{ oid => '8777', array_type_oid => '8778',
+  descr => 'decimal floating point number with 16 significant digits, 8-byte storage',
+  typname => 'decfloat16', typlen => '8', typbyval => 't', typcategory => 'N',
+  typinput => 'decfloat16in', typoutput => 'decfloat16out',
+  typreceive => 'decfloat16recv', typsend => 'decfloat16send',
+  typalign => 'd' },
+{ oid => '8779', array_type_oid => '8780',
+  descr => 'decimal floating point number with 34 significant digits, 16-byte storage',
+  typname => 'decfloat34', typlen => '16', typbyval => 'f', typcategory => 'N',
+  typinput => 'decfloat34in', typoutput => 'decfloat34out',
+  typreceive => 'decfloat34recv', typsend => 'decfloat34send',
+  typalign => 'd' },
+
 ]

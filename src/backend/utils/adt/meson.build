@@ -38,6 +38,7 @@ backend_sources += files(
   'datetime.c',
   'datum.c',
   'dbsize.c',
+  'decfloat.c',
   'ddlutils.c',
   'domains.c',
   'encode.c',

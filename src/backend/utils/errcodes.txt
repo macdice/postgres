@@ -88,6 +88,9 @@ Section: Class 01 - Warning
 01007    W    ERRCODE_WARNING_PRIVILEGE_NOT_GRANTED                          privilege_not_granted
 01006    W    ERRCODE_WARNING_PRIVILEGE_NOT_REVOKED                          privilege_not_revoked
 01004    W    ERRCODE_WARNING_STRING_DATA_RIGHT_TRUNCATION                   string_data_right_truncation
+0168D    W    ERRCODE_WARNING_DECFLOAT_INVALID_OPERATION                     decfloat_invalid_operation
+0168E    W    ERRCODE_WARNING_DECFLOAT_OVERFLOW_OR_UNDERFLOW                 decfloat_overflow_or_underflow
+0168F    W    ERRCODE_WARNING_DECFLOAT_DIVISION_BY_ZERO                      decfloat_division_by_zero
 01P01    W    ERRCODE_WARNING_DEPRECATED_FEATURE                             deprecated_feature
 
 Section: Class 02 - No Data (this is also a warning class per the SQL standard)

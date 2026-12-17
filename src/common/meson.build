@@ -8,6 +8,7 @@ common_sources = files(
   'checksum_helper.c',
   'compression.c',
   'controldata_utils.c',
+  'decfloat.c',
   'encnames.c',
   'exec.c',
   'file_perm.c',
