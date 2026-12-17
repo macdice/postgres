@@ -1097,7 +1097,11 @@ jobs:
       # Keep -Dnls explicitly disabled, as the number of files it creates
       # causes a noticeable slowdown.
       MESON_FEATURES: >-
+        -Dllvm=enabled
         -Dnls=disabled
+
+      # Exercise the LLVM JIT provider in all tests
+      PG_TEST_INITDB_EXTRA_OPTS: -c jit=on -c jit_above_cost=0
 
       CCACHE_MAXSIZE: "500M"
       CCACHE_SLOPPINESS: pch_defines,time_macros
@@ -1136,10 +1140,12 @@ jobs:
           # name:p means MINGW_PACKAGE_PREFIX-only
           pacboy: >-
             ccache:p
+            clang:p
             gcc:p
             icu:p
             libxml2:p
             libxslt:p
+            llvm:p
             lz4:p
             make:p
             meson:p
@@ -1183,6 +1189,51 @@ jobs:
 
       - *ccache_decide_save_step
       - *ccache_save_step
+
+      # If the JIT provider can't be loaded, postgres silently disables JIT,
+      # and all tests would pass without using it.  So check explicitly that
+      # JIT is available and that JITed code works, including raising an
+      # error from a function called by JITed code.
+      - name: JIT smoke test
+        run: |
+          set -eo pipefail
+          smoke=build/jit-smoke
+          rm -rf $smoke
+          meson install -C build --quiet --destdir "$PWD/$smoke/inst"
+          bindir=$(dirname "$(find $smoke/inst -name initdb.exe | head -n 1)")
+          export PATH="$PWD/$bindir:$PATH"
+          find $smoke/inst -name 'llvmjit*'
+
+          initdb --no-instructions -A trust -U postgres -D $smoke/data > $smoke/initdb.log
+          trap 'pg_ctl -D $smoke/data -m immediate stop || true; cat $smoke/server.log' EXIT
+          pg_ctl -D $smoke/data -l $smoke/server.log -w \
+            -o "-p 54329 -c listen_addresses=localhost -c jit=on -c jit_above_cost=0 -c jit_optimize_above_cost=0" start
+
+          # psql is a native Windows program, strip the \r of its CRLFs
+          q() {
+            psql -X -h localhost -p 54329 -U postgres -At -v ON_ERROR_STOP=1 -c "$1" | tr -d '\r'
+          }
+
+          echo "::group::pg_jit_available()"
+          test "$(q 'SELECT pg_jit_available()')" = t
+          echo "::endgroup::"
+
+          echo "::group::expressions and deforming"
+          q "CREATE TABLE jit_t AS SELECT g AS a, g::text AS b, NULL::int AS c FROM generate_series(1, 10000) g"
+          q "EXPLAIN (ANALYZE, BUFFERS OFF) SELECT sum(a), count(b) FROM jit_t WHERE a % 3 = 0" | tee $smoke/explain.out
+          grep -q '^JIT:' $smoke/explain.out
+          test "$(q 'SELECT sum(a), count(b) FROM jit_t WHERE a % 3 = 0')" = "16668333|3333"
+          echo "::endgroup::"
+
+          echo "::group::error raised below JITed code"
+          if q "SELECT sum(1 / (a - 5000)) FROM jit_t" 2> $smoke/error.out; then
+            echo "expected division by zero error"; exit 1
+          fi
+          cat $smoke/error.out
+          grep -q 'division by zero' $smoke/error.out
+          # the backend must have survived the error, and the server too
+          test "$(q 'SELECT count(*) FROM jit_t WHERE c IS NULL')" = 10000
+          echo "::endgroup::"
 
       - name: Test world
         run: *meson_test_world_cmd
