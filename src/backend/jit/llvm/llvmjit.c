@@ -1085,6 +1085,17 @@ llvm_split_symbol_name(const char *name, char **modname, char **funcname)
 /*
  * Attempt to resolve symbol, so LLVM can emit a reference to it.
  */
+#ifdef _MSC_VER
+/*
+ * For *-windows-msvc targets, LLVM emits a reference to _fltused in any code
+ * using floating point, which normally makes the linker pull in the CRT's
+ * floating point support.  It's defined in the static part of the CRT and not
+ * exported by any DLL, so JITed code can't resolve it in the process.  Its
+ * value doesn't matter, so provide our own.
+ */
+static int	llvm_fltused = 0;
+#endif
+
 static uint64_t
 llvm_resolve_symbol(const char *symname, void *ctx)
 {
@@ -1116,6 +1127,11 @@ llvm_resolve_symbol(const char *symname, void *ctx)
 	pfree(funcname);
 	if (modname)
 		pfree(modname);
+
+#ifdef _MSC_VER
+	if (!addr && strcmp(symname, "_fltused") == 0)
+		addr = (uintptr_t) &llvm_fltused;
+#endif
 
 	/* let LLVM will error out - should never happen */
 	if (!addr)
